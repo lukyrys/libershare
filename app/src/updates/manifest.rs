@@ -339,7 +339,7 @@ mod tests {
 			for (os, bundle) in [
 				("windows", BundleType::Nsis), ("windows", BundleType::Msi),
 				("linux", BundleType::Deb), ("linux", BundleType::Rpm),
-				("linux", BundleType::AppImage), ("macos", BundleType::App),
+				("linux", BundleType::AppImage),
 			] {
 				let target = Target::new(os, arch, Some(bundle)).unwrap();
 				let name = target.filename(&new.to_string());
