@@ -30,7 +30,7 @@ export interface Inventory {
 	assets: Asset[];
 }
 
-export function matrix(v: string, updater = true) {
+export function matrix(v: string, _updater = true) {
 	version('v' + v);
 	const prefix = productName + '_' + v + '_';
 	const product = { name: productName, version: v };
