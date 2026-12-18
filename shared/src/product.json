@@ -3,6 +3,6 @@
 	"version": "0.0.1",
 	"identifier": "org.libersoft.libershare",
 	"website": "https://libershare.com",
-	"github": "https://github.com/libersoft-org/libershare",
+	"github": "https://github.com/lukyrys/libershare",
 	"networkList": "https://libershare.com/nets"
 }
