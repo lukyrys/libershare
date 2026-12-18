@@ -162,13 +162,13 @@ function fixtures(build: Origin): string {
 }
 
 test('do not sign a partial, modified or mixed matrix', () => {
-	expect(matrix(v, false).names).toHaveLength(18);
+	expect(matrix(v, false).names).toHaveLength(16);
 	const input = fixtures(id);
 	const dest = () => join(temp(), 'files');
 	assemble(input, dest(), id);
 	for (const patch of [{ attempt: 2 }, { runId: 2 }, { sha: 'c'.repeat(40) }, { tagOid: 'd'.repeat(40) }, { keyHash: 'other' }]) expect(() => assemble(input, dest(), { ...id, ...patch })).toThrow();
-	const job = join(input, 'macos-universal');
-	writeFileSync(join(job, matrix(v).packages.get('macos-universal')![0]!), 'changed');
+	const job = join(input, 'linux-x86_64');
+	writeFileSync(join(job, matrix(v).packages.get('linux-x86_64')![0]!), 'changed');
 	expect(() => assemble(input, dest(), id)).toThrow();
 	rmSync(job, { recursive: true });
 	expect(() => assemble(input, dest(), id)).toThrow();
@@ -191,7 +191,7 @@ test('resume only the same draft with known assets', () => {
 
 const cli = process.env['TAURI_CLI'];
 test.skipIf(!cli)(
-	'Tauri CLI signs all 11 payloads and binds their bytes, version, name and key',
+	'Tauri CLI signs all 10 payloads and binds their bytes, version, name and key',
 	() => {
 		const root = temp();
 		const key = join(root, 'ephemeral');
@@ -217,12 +217,11 @@ test.skipIf(!cli)(
 		writeFileSync(join(files, source), 'source fixture');
 		for (const name of signed) sign(['sign', '--app-version', v, join(files, name)]);
 		const inventory = compose(files, build, pub, new Date().toISOString());
-		expect(inventory.assets).toHaveLength(33);
+		expect(inventory.assets).toHaveLength(29);
 		expect(assets(files, complete)).toEqual(inventory.assets);
 		const manifest = json(join(files, 'latest.json'));
-		expect(Object.keys(manifest.platforms)).toHaveLength(12);
-		expect(manifest.platforms['darwin-x86_64-app']).toEqual(manifest.platforms['darwin-aarch64-app']);
-		expect(readFileSync(join(files, 'SHA256SUMS'), 'utf8').trim().split('\n')).toHaveLength(32);
+		expect(Object.keys(manifest.platforms)).toHaveLength(10);
+		expect(readFileSync(join(files, 'SHA256SUMS'), 'utf8').trim().split('\n')).toHaveLength(28);
 		const name = signed[0]!;
 		const file = join(files, name);
 		const sig = readFileSync(file + '.sig', 'utf8');

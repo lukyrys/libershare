@@ -313,7 +313,7 @@ mod tests {
 			let doc = serde_json::from_slice::<Value>(&body).unwrap();
 			let version = validate(&doc).unwrap();
 			assert_eq!(format!("v{version}"), tag);
-			assert_eq!(doc["platforms"].as_object().unwrap().len(), 12);
+			assert_eq!(doc["platforms"].as_object().unwrap().len(), 10);
 			(dir, body, version)
 		};
 		let (_, a, old) = read("A");

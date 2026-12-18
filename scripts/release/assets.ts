@@ -34,7 +34,6 @@ export function matrix(v: string, updater = true) {
 	version('v' + v);
 	const prefix = productName + '_' + v + '_';
 	const product = { name: productName, version: v };
-	const mac = packageNames(product, 'macos', 'universal');
 	const packages = new Map<string, string[]>();
 	const targets = new Map<string, string>();
 	for (const arch of ['x86_64', 'aarch64']) {
@@ -46,9 +45,7 @@ export function matrix(v: string, updater = true) {
 		packages.set(l, Object.values(linux));
 		for (const kind of ['nsis', 'msi']) targets.set(w + '-' + kind, windows[kind]!);
 		for (const kind of ['appimage', 'deb', 'rpm']) targets.set(l + '-' + kind, linux[kind]!);
-		targets.set('darwin-' + arch + '-app', mac['updater']!);
 	}
-	packages.set('macos-universal', updater ? Object.values(mac) : [mac['dmg']!, mac['zip']!]);
 	const signed = [...new Set(targets.values())].sort();
 	const source = prefix + 'source.tar.gz';
 	const names = [...packages.values()].flat().sort();
