@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(inputs.full && '[{"runner":"ubuntu-24.04","job":"linux-x86_64","arch":"x86_64","environment":"unsigned-builds"},{"runner":"ubuntu-24.04-arm","job":"linux-aarch64","arch":"aarch64","environment":"unsigned-builds"},{"runner":"windows-2022","job":"windows-x86_64","arch":"x86_64","environment":"windows-signing"},{"runner":"windows-11-arm","job":"windows-aarch64","arch":"aarch64","environment":"windows-signing"},{"runner":"macos-15-intel","job":"macos-universal","arch":"universal","environment":"macos-signing"}]' || '[{"runner":"macos-15-intel","job":"macos-universal","arch":"universal","environment":"unsigned-builds"}]') }}
+        target: ${{ fromJSON(inputs.full && '[{"runner":"ubuntu-24.04","job":"linux-x86_64","arch":"x86_64","environment":"unsigned-builds"},{"runner":"ubuntu-24.04-arm","job":"linux-aarch64","arch":"aarch64","environment":"unsigned-builds"},{"runner":"windows-2022","job":"windows-x86_64","arch":"x86_64","environment":"windows-signing"},{"runner":"windows-11-arm","job":"windows-aarch64","arch":"aarch64","environment":"windows-signing"},{"runner":"macos-15","job":"macos-universal","arch":"universal","environment":"macos-signing"}]' || '[{"runner":"macos-15","job":"macos-universal","arch":"universal","environment":"unsigned-builds"}]') }}
     env:
       BUILD_JOB: ${{ matrix.target.job }}
       ARCH: ${{ matrix.target.arch }}
