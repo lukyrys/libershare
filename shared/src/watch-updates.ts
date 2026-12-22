@@ -1,4 +1,5 @@
 import type { IRpcClient } from './api.ts';
+import { ErrorCodes } from './errors.ts';
 import { isNewerVersion, isReleaseVersion, type UpdateStatus } from './updates.ts';
 
 const event = 'system:updateStatus';
@@ -6,6 +7,7 @@ const params = { events: [event] };
 const statusTimeout = 5000;
 const checkTimeout = 20000; // The server can spend up to 15 seconds fetching the manifest.
 
+/** Check a status that came from another version of the program. Throws when it is malformed. */
 export function readUpdateStatus(value: UpdateStatus): UpdateStatus {
 	if (!value || !isReleaseVersion(value.serverVersion) || (value.latestVersion !== null && !isReleaseVersion(value.latestVersion)) || !Number.isSafeInteger(value.revision) || value.revision < 0 || !['disabled', 'unknown', 'checking', 'ok', 'error'].includes(value.state) || typeof value.available !== 'boolean' || typeof value.enabled !== 'boolean' || (value.checkedAt !== null && (typeof value.checkedAt !== 'string' || !Number.isFinite(Date.parse(value.checkedAt))))) throw new Error('Invalid update status');
 	return value;
@@ -20,6 +22,7 @@ export function updateTargets(status: UpdateStatus, clientVersion: string | null
 	return targets;
 }
 
+/** Ask the server to check now, regardless of its automatic checks. */
 export async function checkForUpdates(api: Pick<IRpcClient, 'call'>, timeoutMs?: number): Promise<UpdateStatus> {
 	return readUpdateStatus(await api.call<UpdateStatus>('system.updateCheck', {}, Math.min(timeoutMs ?? checkTimeout, checkTimeout)));
 }
@@ -50,13 +53,19 @@ export function watchUpdates(api: IRpcClient, onStatus: (status: UpdateStatus) =
 	}
 	async function start(): Promise<void> {
 		api.on(event, receive);
-		try {
-			if ((await api.call('events.subscribe', params, limit)) !== true) throw new Error('Update subscription refused');
-			if (active) receive(await api.call<UpdateStatus>('system.updateStatus', {}, limit));
-		} catch {
-			if (!active) return;
-			stop();
-			if (revision < 0) unavailable();
+		// An event carries the whole status, so once one arrives the first answer is not needed.
+		while (active && revision < 0) {
+			try {
+				if ((await api.call('events.subscribe', params, limit)) !== true) throw new Error('Update subscription refused');
+				if (active) receive(await api.call<UpdateStatus>('system.updateStatus', {}, limit));
+				return;
+			} catch (error) {
+				// A server busy with its start answers late. Only a refusal means that it cannot tell.
+				if ((error as { code?: string })?.code === ErrorCodes.REQUEST_TIMEOUT) continue;
+				if (!active || revision >= 0) return;
+				stop();
+				unavailable();
+			}
 		}
 	}
 	void start();

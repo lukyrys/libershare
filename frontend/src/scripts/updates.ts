@@ -9,6 +9,7 @@ import { addNotification } from './notifications.ts';
 import { translations, tt } from './language.ts';
 import { openExternalURL } from './utils.ts';
 
+/** Update state owned by the desktop app. A higher revision replaces a lower one. */
 export interface DesktopUpdate {
 	mode: 'off' | 'notify' | 'install';
 	state: UpdateStatus['state'] | 'downloading' | 'verifying' | 'stopping' | 'installing';
@@ -33,19 +34,29 @@ function bridge(): Bridge {
 	return (window as unknown as { __TAURI__: Bridge }).__TAURI__;
 }
 
+/** State of the desktop app, null in a browser. */
 export const desktopUpdate = writable<DesktopUpdate | null>(null);
+/** State of the connected server, null in the desktop app and while disconnected. */
 export const webUpdate = writable<UpdateStatus | null>(null);
+/** Whether this build can check for updates at all. */
 export const updateAvailable = derived([desktopUpdate, webUpdate], ([desktop, web]) => (desktop ? desktop.mode !== 'off' : web?.available === true));
+/** A manual check is running. */
 export const checking = writable(false);
+/** The last request to the server or the app failed. */
 export const checkingError = writable(false);
+/** The connected server runs the same version as this app, so a failed update can be left behind. */
 export const matchedBackend = writable(false);
+/** Version whose offer the user put off in this session. */
 export const dismissedVersion = writable<string | null>(null);
+/** An installation was confirmed and has not ended yet. */
 export const installing = writable(false);
 const installError = writable(false);
-const recoveryDismissed = writable(false);
-export const updateDialog = derived([desktopUpdate, connected, dismissedVersion, installError, recoveryDismissed], ([update, online, later, failed, continued]) => {
+/** The last error came from an installation, not from a check. Stays set after its dialog is closed. */
+export const installFailed = writable(false);
+/** Which update dialog to show, null for none. */
+export const updateDialog = derived([desktopUpdate, connected, dismissedVersion, installError], ([update, online, later, failed]) => {
 	if (!update) return null;
-	if (update.recovery === 'failed' && !continued) return 'recovery';
+	if (update.recovery === 'failed') return 'recovery';
 	if (['downloading', 'verifying', 'stopping', 'installing'].includes(update.state)) return 'progress';
 	if (failed) return 'error';
 	if (online && update.mode === 'install' && update.state === 'ok' && update.offerId && update.latestVersion && update.latestVersion !== later && isNewerVersion(update.latestVersion, productVersion)) return 'offer';
@@ -73,7 +84,11 @@ function applyWeb(status: UpdateStatus): void {
 function applyDesktop(status: DesktopUpdate): void {
 	const previous = get(desktopUpdate);
 	if (previous && status.revision <= previous.revision) return;
-	if (status.state === 'error' && (get(installing) || get(updateDialog) === 'progress')) installError.set(true);
+	if (status.state !== 'error') installFailed.set(false);
+	else if (get(installing) || get(updateDialog) === 'progress') {
+		installError.set(true);
+		installFailed.set(true);
+	}
 	desktopUpdate.set(status);
 	checkingError.set(false);
 }
@@ -87,7 +102,7 @@ function startDesktop(): () => void {
 	let closed = false;
 	let unlisten: (() => void) | undefined;
 	let unsubscribe: (() => void) | undefined;
-	let confirming = false;
+	let confirmation = 0;
 
 	// Listen before requesting the initial snapshot, even when the new backend cannot start.
 	async function start(): Promise<void> {
@@ -106,28 +121,38 @@ function startDesktop(): () => void {
 
 	const recovery = derived([desktopUpdate, connected], ([status, online]) => (online ? status?.recovery : null));
 	const unsubscribeRecovery = recovery.subscribe(state => {
-		if (state !== 'pending' && state !== 'failed') return;
-		const session = connection;
-		void api
-			.call<{ serverVersion: string }>('system.updateStatus', {}, 5000)
-			.then(async ({ serverVersion }) => {
-				if (closed || session !== connection || !isReleaseVersion(serverVersion)) return;
-				matchedBackend.set(serverVersion === productVersion);
-				if (get(desktopUpdate)?.recovery === 'pending' && !confirming) {
-					confirming = true;
-					await invoke('app_update_confirm', { serverVersion }).finally(() => (confirming = false));
-				}
-			})
-			.catch(() => checkingError.set(true));
+		const current = ++confirmation;
+		if (state === 'pending' || state === 'failed') void confirm(() => current === confirmation);
 	});
+
+	// A server busy with its first start can miss one request, so ask until it answers.
+	async function confirm(wanted: () => boolean): Promise<void> {
+		while (wanted()) {
+			try {
+				const { serverVersion } = await api.call<{ serverVersion: string }>('system.updateStatus', {}, 5000);
+				if (!wanted()) return;
+				if (!isReleaseVersion(serverVersion)) throw new Error('Invalid server version');
+				matchedBackend.set(serverVersion === productVersion);
+				// The app decides whether the answer still counts, also after its deadline.
+				await invoke('app_update_confirm', { serverVersion });
+				return;
+			} catch {
+				if (!wanted()) return;
+				checkingError.set(true);
+				await new Promise(resolve => setTimeout(resolve, 2000));
+			}
+		}
+	}
 	return () => {
 		closed = true;
+		confirmation++;
 		unlisten?.();
 		unsubscribe?.();
 		unsubscribeRecovery();
 	};
 }
 
+/** Follow update states and announce new versions until the returned function is called. */
 export function startUpdates(): () => void {
 	let stop: ((online?: boolean) => void) | undefined;
 	// A cached result may arrive before the first language file has loaded.
@@ -162,6 +187,7 @@ export function startUpdates(): () => void {
 	};
 }
 
+/** Check on request of the user, which also brings back an offer that was put off. */
 export async function checkNow(): Promise<void> {
 	if (get(checking) || !get(updateAvailable)) return;
 	const session = connection;
@@ -182,6 +208,7 @@ export async function checkNow(): Promise<void> {
 	}
 }
 
+/** Open the page of the offered release in the system browser. */
 export function openRelease(): void {
 	if (nativeBackend) {
 		void bridge()
@@ -193,19 +220,25 @@ export function openRelease(): void {
 	}
 }
 
+/** Download and install the offer the user has just confirmed. */
 export async function installUpdate(offerId: string): Promise<void> {
 	const status = get(desktopUpdate);
 	if (get(installing) || !offerId || status?.offerId !== offerId || status.mode !== 'install' || status.state !== 'ok') return;
 	installing.set(true);
 	try {
 		await invoke('app_update_install', { offerId });
-	} catch {
-		installError.set(true);
+	} catch (error) {
+		// A check has just started and will bring its own offer.
+		if (error === 'UPDATE_BUSY') return;
+		// An offer lasts one day. Get a fresh one for the user to confirm instead of reporting a failure.
+		if (error === 'UPDATE_EXPIRED') await checkNow();
+		if (error !== 'UPDATE_EXPIRED' || get(checkingError) || get(desktopUpdate)?.state === 'error') installError.set(true);
 	} finally {
 		installing.set(false);
 	}
 }
 
+/** Stop the running download. The offer stays available on the About page. */
 export async function cancelUpdate(offerId: string): Promise<void> {
 	try {
 		dismissedVersion.set(get(desktopUpdate)?.latestVersion ?? null);
@@ -215,6 +248,18 @@ export async function cancelUpdate(offerId: string): Promise<void> {
 	}
 }
 
+/** Leave a failed update behind, so that the app checks for new versions again. */
+async function continueWithout(version: string | null): Promise<void> {
+	dismissedVersion.set(version);
+	checkingError.set(false);
+	try {
+		await invoke('app_update_continue');
+	} catch {
+		checkingError.set(true);
+	}
+}
+
+/** Close the current dialog in the way that is safe for its state. */
 export function dismissUpdate(): void {
 	const update = get(desktopUpdate);
 	if (!update) return;
@@ -223,7 +268,7 @@ export function dismissUpdate(): void {
 			if (!get(installing)) dismissedVersion.set(update.latestVersion);
 			break;
 		case 'recovery':
-			if (get(connected) && get(matchedBackend)) recoveryDismissed.set(true);
+			if (get(connected) && get(matchedBackend)) void continueWithout(update.expectedVersion);
 			break;
 		case 'error':
 			dismissedVersion.set(update.latestVersion);
@@ -234,6 +279,7 @@ export function dismissUpdate(): void {
 	}
 }
 
+/** Restart or quit the app after an update that did not start properly. */
 export async function recoverUpdate(action: 'retry' | 'quit'): Promise<void> {
 	try {
 		await bridge().core.invoke(action === 'retry' ? 'app_update_retry' : 'app_quit');

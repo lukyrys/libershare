@@ -9,6 +9,8 @@ use super::{Failure, Policy};
 
 pub const METADATA_LIMIT: usize = 256 * 1024;
 pub const PACKAGE_LIMIT: usize = 512 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct Target {
@@ -48,9 +50,7 @@ impl Target {
 			let path = tauri::process::current_binary(&app.env()).ok()?;
 			if target.kind == "app" {
 				let bundle = path.parent()?.parent()?.parent()?;
-				if bundle.extension()? != "app" || bundle.starts_with("/Volumes")
-					|| bundle.components().any(|part| part.as_os_str() == "AppTranslocation")
-				{
+				if !replaceable(bundle, Path::new("/Volumes")) {
 					return None;
 				}
 			}
@@ -89,6 +89,15 @@ impl Target {
 	}
 }
 
+// Disk images and other disks are both mounted under /Volumes. The updater unpacks the new app next
+// to the old one there, which a disk image refuses.
+fn replaceable(bundle: &Path, volumes: &Path) -> bool {
+	bundle.extension().is_some_and(|ext| ext == "app")
+		&& !bundle.components().any(|part| part.as_os_str() == "AppTranslocation")
+		&& (!bundle.starts_with(volumes)
+			|| bundle.parent().is_some_and(|dir| tempfile::NamedTempFile::new_in(dir).is_ok()))
+}
+
 pub fn stable(value: &str) -> Option<Version> {
 	let version = Version::parse(value).ok()?;
 	(version.pre.is_empty() && version.build.is_empty() && version.to_string() == value
@@ -104,7 +113,7 @@ pub struct Candidate {
 }
 
 pub async fn check(app: &AppHandle, policy: &Policy) -> Result<Candidate, Failure> {
-	let body = bounded_get(&policy.endpoint, METADATA_LIMIT, Duration::from_secs(15), |_, _| {}).await?;
+	let body = bounded_get(&policy.endpoint, METADATA_LIMIT, Some(Duration::from_secs(15)), |_, _| {}).await?;
 	select(app, policy, &body)
 }
 
@@ -141,27 +150,36 @@ fn validate(doc: &Value) -> Result<Version, Failure> {
 	doc["version"].as_str().and_then(stable).ok_or(Failure::Invalid)
 }
 
-pub async fn bounded_get(
-	url: &Url,
-	limit: usize,
-	timeout: Duration,
-	progress: impl FnMut(usize, Option<u64>),
-) -> Result<Vec<u8>, Failure> {
-	if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-		return Err(Failure::Invalid);
-	}
+fn client(idle: Duration) -> Result<reqwest::ClientBuilder, Failure> {
 	if rustls::crypto::CryptoProvider::get_default().is_none() {
 		// Use the updater plugin's provider when it has not built its client yet.
 		#[allow(deprecated)]
 		let _ = rustls::crypto::ring::default_provider().install_default();
 		rustls::crypto::CryptoProvider::get_default().ok_or(Failure::Network)?;
 	}
-	let client = reqwest::Client::builder()
+	Ok(reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).read_timeout(idle))
+}
+
+/// Without a total timeout, the transfer may take as long as data keeps arriving.
+pub async fn bounded_get(
+	url: &Url,
+	limit: usize,
+	timeout: Option<Duration>,
+	progress: impl FnMut(usize, Option<u64>),
+) -> Result<Vec<u8>, Failure> {
+	if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+		return Err(Failure::Invalid);
+	}
+	let client = client(IDLE_TIMEOUT)?
 		.https_only(true)
 		.redirect(reqwest::redirect::Policy::limited(5))
 		.build()
 		.map_err(|_| Failure::Network)?;
-	let response = client.get(url.clone()).timeout(timeout).send().await.map_err(|_| Failure::Network)?;
+	let mut request = client.get(url.clone());
+	if let Some(timeout) = timeout {
+		request = request.timeout(timeout);
+	}
+	let response = request.send().await.map_err(|_| Failure::Network)?;
 	read_body(response, limit, progress).await
 }
 
@@ -269,13 +287,26 @@ mod tests {
 	}
 
 	#[test]
+	fn a_mac_app_on_another_disk_can_be_replaced_but_not_on_a_disk_image() {
+		let volumes = tempfile::tempdir().unwrap();
+		let volumes = volumes.path();
+		let disk = volumes.join("Data");
+		std::fs::create_dir(&disk).unwrap();
+		assert!(replaceable(&disk.join("Demo.app"), volumes));
+		assert!(!replaceable(&volumes.join("Missing/Demo.app"), volumes));
+		assert!(!replaceable(&disk.join("Demo"), volumes));
+		assert!(replaceable(Path::new("/Applications/Demo.app"), volumes));
+		assert!(!replaceable(Path::new("/private/var/AppTranslocation/x/Demo.app"), volumes));
+	}
+
+	#[test]
 	fn bounded_download_checks_the_scheme_size_and_cancellation() {
 		use futures_util::{future::{AbortHandle, Abortable}, stream, StreamExt};
 		use tauri::http::Response;
 
 		tauri::async_runtime::block_on(async {
 			let url = Url::parse("http://example.invalid/latest.json").unwrap();
-			assert_eq!(bounded_get(&url, 16, Duration::from_secs(1), |_, _| {}).await, Err(Failure::Invalid));
+			assert_eq!(bounded_get(&url, 16, Some(Duration::from_secs(1)), |_, _| {}).await, Err(Failure::Invalid));
 
 			let response = Response::new("abcd").into();
 			assert_eq!(read_body(response, 3, |_, _| panic!("over limit")).await, Err(Failure::Invalid));
@@ -293,6 +324,40 @@ mod tests {
 			let read = read_body(response, 3, |_, _| handle.abort());
 			assert!(Abortable::new(read, reg).await.is_err());
 		});
+	}
+
+	#[test]
+	fn a_slow_download_finishes_and_a_stalled_one_is_given_up() {
+		use std::io::{Read, Write};
+
+		let idle = Duration::from_millis(1500);
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/package", listener.local_addr().unwrap());
+		let server = std::thread::spawn(move || {
+			for stall in [false, true] {
+				let (mut peer, _) = listener.accept().unwrap();
+				let _ = peer.read(&mut [0; 4096]).unwrap();
+				peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n").unwrap();
+				for _ in 0..if stall { 1 } else { 6 } {
+					std::thread::sleep(Duration::from_millis(400));
+					peer.write_all(b"x").unwrap();
+				}
+				if stall {
+					// Keep the connection open until the client leaves.
+					let _ = peer.read(&mut [0; 1]);
+				}
+			}
+		});
+		tauri::async_runtime::block_on(async {
+			let client = client(idle).unwrap().no_proxy().build().unwrap();
+			let started = std::time::Instant::now();
+			let response = client.get(&url).send().await.unwrap();
+			assert_eq!(read_body(response, 6, |_, _| {}).await, Ok(b"xxxxxx".to_vec()));
+			assert!(started.elapsed() > idle);
+			let response = client.get(&url).send().await.unwrap();
+			assert_eq!(read_body(response, 6, |_, _| {}).await, Err(Failure::Network));
+		});
+		server.join().unwrap();
 	}
 
 	// The manual build supplies two signed feeds. Exercise the real plugin without
@@ -471,14 +536,35 @@ mod tests {
 	}
 
 	#[test]
+	fn a_cancelled_download_returns_the_offer_under_a_new_id() {
+		use crate::updates::{Inner, Offer};
+		use std::time::Instant;
+
+		let issued = Instant::now();
+		let mut inner = Inner::default();
+		inner.status.mode = "install";
+		inner.status.offer_id = Some("old".into());
+		inner.offer = Some(Offer { update: signed_offer("1.10.0"), filename: FILENAME.into(), issued });
+		inner.consume("old", issued).unwrap();
+		inner.cancelled();
+		assert_eq!(inner.status.state, "ok");
+		let id = inner.status.offer_id.clone().unwrap();
+		// The abandoned download may still report progress under the old ID.
+		assert_ne!(id, "old");
+		assert!(inner.consume("old", issued).is_err());
+		let offer = inner.consume(&id, issued).unwrap();
+		verify(offer.update, &offer.filename, BYTES.to_vec()).unwrap();
+	}
+
+	#[test]
 	fn a_repeated_manual_check_is_limited_without_being_refused() {
 		use crate::updates::Inner;
 		use std::time::Instant;
 
 		let mut inner = Inner::default();
-		assert!(inner.checking_allowed(true));
+		assert!(inner.checking_allowed(true, Instant::now()));
 		inner.attempt = Some(Instant::now());
-		assert!(!inner.checking_allowed(true) && !inner.occupied(true));
+		assert!(!inner.checking_allowed(true, Instant::now()) && !inner.occupied(true));
 		inner.status.recovery = Some("pending");
 		assert!(inner.occupied(true));
 		inner.status.recovery = Some("failed");
@@ -490,7 +576,7 @@ mod tests {
 
 	#[test]
 	fn only_clean_shutdown_of_a_verified_package_reaches_the_installer() {
-		use crate::updates::{install_verified, recovery, Lifecycle, Status};
+		use crate::updates::{install_verified, Lifecycle};
 
 		let update = signed_offer("1.10.0");
 		for (bytes, code, exit_before, expected_stops, expected_installs, expected_error) in [
@@ -499,14 +585,13 @@ mod tests {
 			(BYTES, 0, true, 1, 0, None),
 			(BYTES, 0, false, 1, 1, None),
 		] {
-			let tmp = tempfile::tempdir().unwrap();
 			let lifecycle = Lifecycle::default();
 			let mut stops = 0;
 			let mut installs = 0;
 			let result = verify(update.clone(), FILENAME, bytes.to_vec()).and_then(|package| {
 				assert!(lifecycle.begin_update());
 				install_verified(
-					package, &lifecycle, tmp.path(),
+					package, &lifecycle,
 					|| { stops += 1; code },
 					|| { if exit_before { assert!(!lifecycle.finish()); } },
 					|received| {
@@ -518,22 +603,6 @@ mod tests {
 			});
 			assert_eq!(result.err(), expected_error);
 			assert_eq!((stops, installs), (expected_stops, expected_installs));
-			if installs > 0 {
-				let mut status = Status { mode: "install", ..Status::default() };
-				recovery::read(tmp.path(), &mut status);
-				assert_eq!(status.expected_version.as_deref(), Some("1.10.0"));
-			}
 		}
-
-		let tmp = tempfile::tempdir().unwrap();
-		let lifecycle = Lifecycle::default();
-		assert!(lifecycle.begin_update());
-		let package = verify(update, FILENAME, BYTES.to_vec()).unwrap();
-		let error = install_verified(
-			package, &lifecycle, &tmp.path().join("missing"),
-			|| 0, || panic!("cannot persist attempt"), |_| panic!("cannot install"),
-		);
-		assert_eq!(error, Err(Failure::Storage));
-		assert!(lifecycle.relaunch());
 	}
 }

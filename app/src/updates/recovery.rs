@@ -11,6 +11,7 @@ const CACHE: &str = ".update-cache.json";
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
+const FORGET_RETRY: Duration = Duration::from_secs(10);
 
 fn load(path: &Path) -> Option<Value> {
 	let mut bytes = Vec::new();
@@ -29,8 +30,19 @@ fn write(dir: &Path, file: &str, data: Value) -> io::Result<()> {
 	Ok(())
 }
 
-pub fn record(dir: &Path, version: &str) -> io::Result<()> {
+fn record(dir: &Path, version: &str) -> io::Result<()> {
 	write(dir, ATTEMPT, json!({"expectedVersion": version}))
+}
+
+// The attempt is on disk before anything stops. Whatever ends it afterwards, the next start
+// finds the old version still running and reports that the update did not happen.
+pub fn prepare(dir: &Path, version: &str, begin: impl FnOnce() -> bool) -> Result<(), Failure> {
+	record(dir, version).map_err(|_| Failure::Storage)?;
+	if !begin() {
+		let _ = fs::remove_file(dir.join(ATTEMPT));
+		return Err(Failure::Backend);
+	}
+	Ok(())
 }
 
 pub fn save_cache(dir: &Path, version: &str, checked: u64) -> io::Result<()> {
@@ -104,14 +116,18 @@ impl Updates {
 		Self::publish(app, inner);
 	}
 
-	fn observe(app: &AppHandle, inner: &mut Inner) -> Option<bool> {
-		let startup = inner.startup.as_mut()?;
-		let state = app.state::<BackendBridge>().update_readiness();
-		if !startup.waiting(Instant::now(), state) {
-			Self::fail_startup(app, inner);
-			return None;
+	fn observe(app: &AppHandle, inner: &mut Inner) -> bool {
+		let Some(startup) = inner.startup.as_mut() else { return false };
+		let bridge = app.state::<BackendBridge>();
+		// Closing the app is not a failed start. The next one confirms the update.
+		if bridge.closing() {
+			return false;
 		}
-		Some(state == Ok((true, true)))
+		let waiting = startup.waiting(Instant::now(), bridge.update_readiness());
+		if !waiting {
+			Self::fail_startup(app, inner);
+		}
+		waiting
 	}
 
 	pub fn monitor(&self, app: &AppHandle, started: Instant) {
@@ -123,7 +139,7 @@ impl Updates {
 		tauri::async_runtime::spawn(async move {
 			let updates = app.state::<Updates>();
 			loop {
-				if Self::observe(&app, &mut updates.inner.lock().unwrap()).is_none() {
+				if !Self::observe(&app, &mut updates.inner.lock().unwrap()) {
 					break;
 				}
 				tokio::time::sleep(Duration::from_millis(100)).await;
@@ -133,28 +149,67 @@ impl Updates {
 
 	pub fn confirm(&self, app: &AppHandle, server: &str) -> Result<Status, String> {
 		let mut inner = self.inner.lock().unwrap();
-		if inner.status.recovery != Some("pending") {
+		if !inner.unconfirmed() {
 			return Ok(inner.status.clone());
 		}
-		if Self::observe(app, &mut inner) != Some(true) {
+		if !app.try_state::<BackendBridge>().is_some_and(|b| b.update_readiness() == Ok((true, true))) {
 			return Err("UPDATE_UNAVAILABLE".into());
 		}
-		inner.startup = None;
-		let current = app.package_info().version.to_string();
-		let result = complete(&self.dir, &current, server, inner.status.expected_version.as_deref());
-		inner.status.recovery = Some(if result.is_ok() { "success" } else { "failed" });
-		inner.status.error = result.err();
+		inner.confirm(&self.dir, &app.package_info().version.to_string(), server);
+		if inner.leftover {
+			Self::forget_later(app.clone());
+		}
 		Ok(Self::publish(app, &mut inner))
+	}
+
+	// Another program can hold the record for a moment. Left there, the next start would judge it again.
+	fn forget_later(app: AppHandle) {
+		tauri::async_runtime::spawn(async move {
+			let updates = app.state::<Updates>();
+			loop {
+				tokio::time::sleep(FORGET_RETRY).await;
+				if updates.inner.lock().unwrap().forget(&updates.dir) {
+					break;
+				}
+			}
+		});
 	}
 }
 
-fn complete(dir: &Path, current: &str, server: &str, expected: Option<&str>) -> Result<(), Failure> {
-	if current != server || manifest::stable(server).is_none() {
-		return Err(Failure::Backend);
+impl Inner {
+	// A deadline only decides when to offer help. A slow start may still end well and confirm the update.
+	fn unconfirmed(&self) -> bool {
+		self.status.expected_version.is_some() && match self.status.recovery {
+			Some("pending") => true,
+			Some("failed") => self.status.error == Some(Failure::Backend),
+			_ => false,
+		}
 	}
-	// A refused installer may return to a working old pair. Report that once.
-	fs::remove_file(dir.join(ATTEMPT)).map_err(|_| Failure::Storage)?;
-	if Some(current) != expected {
+
+	fn confirm(&mut self, dir: &Path, current: &str, server: &str) {
+		self.startup = None;
+		let result = complete(current, server, self.status.expected_version.as_deref());
+		// A refused installer may return to a working old pair. Report that once.
+		if result != Err(Failure::Backend) {
+			self.leftover = true;
+			self.forget(dir);
+		}
+		self.status.recovery = Some(if result.is_ok() { "success" } else { "failed" });
+		self.status.error = result.err();
+	}
+
+	fn forget(&mut self, dir: &Path) -> bool {
+		if self.leftover {
+			self.leftover = fs::remove_file(dir.join(ATTEMPT)).is_err_and(|e| e.kind() != io::ErrorKind::NotFound);
+		}
+		!self.leftover
+	}
+}
+
+fn complete(current: &str, server: &str, expected: Option<&str>) -> Result<(), Failure> {
+	let running = manifest::stable(server).filter(|_| current == server).ok_or(Failure::Backend)?;
+	// A broken release is repaired by installing a newer one by hand, so a higher version counts too.
+	if expected.and_then(manifest::stable).is_none_or(|expected| running < expected) {
 		return Err(Failure::Install);
 	}
 	Ok(())
@@ -186,14 +241,94 @@ mod tests {
 		let mut status = Status { mode: "install", ..Status::default() };
 		read(dir, &mut status);
 		assert_eq!(status.recovery, Some("pending"));
-		let expected = status.expected_version.as_deref();
-		assert_eq!(complete(dir, "1.10.0", "1.9.9", expected), Err(Failure::Backend));
+		let mut inner = Inner { status, ..Inner::default() };
+		inner.confirm(dir, "1.10.0", "1.9.9");
+		assert_eq!(inner.status.error, Some(Failure::Backend));
 		assert!(dir.join(ATTEMPT).exists());
-		assert_eq!(complete(dir, "1.10.0", "1.10.0", expected), Ok(()));
+		inner.confirm(dir, "1.10.0", "1.10.0");
+		assert_eq!(inner.status.recovery, Some("success"));
 		assert!(!dir.join(ATTEMPT).exists());
 		record(dir, "1.10.0").unwrap();
-		assert_eq!(complete(dir, "1.9.9", "1.9.9", expected), Err(Failure::Install));
+		inner.confirm(dir, "1.9.9", "1.9.9");
+		assert_eq!(inner.status.error, Some(Failure::Install));
 		assert!(!dir.join(ATTEMPT).exists());
+	}
+
+	#[test]
+	fn a_newer_version_installed_by_hand_repairs_a_failed_update() {
+		assert_eq!(complete("1.10.1", "1.10.1", Some("1.10.0")), Ok(()));
+		assert_eq!(complete("1.10.0", "1.10.0", Some("1.10.0")), Ok(()));
+		assert_eq!(complete("1.9.9", "1.9.9", Some("1.10.0")), Err(Failure::Install));
+		assert_eq!(complete("1.10.1", "1.10.0", Some("1.10.0")), Err(Failure::Backend));
+		assert_eq!(complete("1.10.0", "1.10.0", None), Err(Failure::Install));
+	}
+
+	#[test]
+	fn a_record_that_cannot_be_deleted_does_not_spoil_a_successful_update() {
+		let tmp = tempfile::tempdir().unwrap();
+		let dir = tmp.path();
+		let mut inner = Inner::default();
+		inner.status.expected_version = Some("1.10.0".into());
+		// The record is already gone.
+		inner.confirm(dir, "1.10.0", "1.10.0");
+		assert_eq!(inner.status.recovery, Some("success"));
+		assert!(!inner.leftover);
+		// A directory in its place refuses to be deleted as a file on every system.
+		fs::create_dir(dir.join(ATTEMPT)).unwrap();
+		inner.confirm(dir, "1.10.0", "1.10.0");
+		assert_eq!(inner.status.recovery, Some("success"));
+		assert!(inner.leftover && !inner.forget(dir));
+		fs::remove_dir(dir.join(ATTEMPT)).unwrap();
+		record(dir, "1.10.0").unwrap();
+		assert!(inner.forget(dir));
+		assert!(!dir.join(ATTEMPT).exists());
+		// Nothing is left over, so the record of the next update stays.
+		record(dir, "1.11.0").unwrap();
+		assert!(inner.forget(dir));
+		assert!(dir.join(ATTEMPT).exists());
+	}
+
+	#[test]
+	fn an_attempt_that_stops_before_the_installer_is_reported_on_the_next_start() {
+		let tmp = tempfile::tempdir().unwrap();
+		let dir = tmp.path();
+		assert_eq!(prepare(&dir.join("missing"), "1.10.0", || panic!("nothing may stop")), Err(Failure::Storage));
+		assert_eq!(prepare(dir, "1.10.0", || false), Err(Failure::Backend));
+		assert!(!dir.join(ATTEMPT).exists());
+		assert_eq!(prepare(dir, "1.10.0", || dir.join(ATTEMPT).exists()), Ok(()));
+		// The backend failed to stop, so the old version starts again.
+		let mut inner = Inner::default();
+		inner.status.mode = "install";
+		read(dir, &mut inner.status);
+		assert_eq!(inner.status.recovery, Some("pending"));
+		inner.confirm(dir, "1.9.9", "1.9.9");
+		assert_eq!(inner.status.recovery, Some("failed"));
+		assert_eq!(inner.status.error, Some(Failure::Install));
+	}
+
+	#[test]
+	fn a_start_slower_than_its_deadline_can_still_confirm_the_update() {
+		let tmp = tempfile::tempdir().unwrap();
+		let dir = tmp.path();
+		record(dir, "1.10.0").unwrap();
+		let mut inner = Inner::default();
+		inner.status.mode = "install";
+		read(dir, &mut inner.status);
+		inner.status.recovery = Some("failed");
+		inner.status.error = Some(Failure::Backend);
+		assert!(inner.occupied(true));
+		inner.confirm(dir, "1.10.0", "1.9.9");
+		assert_eq!(inner.status.recovery, Some("failed"));
+		assert!(inner.unconfirmed());
+		inner.confirm(dir, "1.10.0", "1.10.0");
+		assert_eq!(inner.status.recovery, Some("success"));
+		assert_eq!(inner.status.error, None);
+		assert!(!inner.occupied(true) && !inner.unconfirmed());
+		assert!(!dir.join(ATTEMPT).exists());
+		// A refused installer has already been reported and must not be judged again.
+		inner.status.recovery = Some("failed");
+		inner.status.error = Some(Failure::Install);
+		assert!(!inner.unconfirmed());
 	}
 
 	#[test]

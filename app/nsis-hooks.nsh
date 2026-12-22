@@ -44,12 +44,15 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ; Create uninstall shortcut in Start Menu
-  CreateShortCut "$SMPROGRAMS\${STARTMENUFOLDER}\Uninstall ${PRODUCTNAME}.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\uninstall.exe" 0
-  ; Create debug mode shortcut in Start Menu
-  CreateShortCut "$SMPROGRAMS\${STARTMENUFOLDER}\${PRODUCTNAME} - debug.lnk" "$INSTDIR\${MAINBINARYNAME}" "/debug"
-  ; Create debug mode shortcut on Desktop
-  CreateShortCut "$DESKTOP\${PRODUCTNAME} - debug.lnk" "$INSTDIR\${MAINBINARYNAME}" "/debug"
+  ; An update keeps the shortcuts as the user left them, like the installer template does.
+  ${If} $UpdateMode <> 1
+    ; Create uninstall shortcut in Start Menu
+    CreateShortCut "$SMPROGRAMS\${STARTMENUFOLDER}\Uninstall ${PRODUCTNAME}.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\uninstall.exe" 0
+    ; Create debug mode shortcut in Start Menu
+    CreateShortCut "$SMPROGRAMS\${STARTMENUFOLDER}\${PRODUCTNAME} - debug.lnk" "$INSTDIR\${MAINBINARYNAME}" "/debug"
+    ; Create debug mode shortcut on Desktop
+    CreateShortCut "$DESKTOP\${PRODUCTNAME} - debug.lnk" "$INSTDIR\${MAINBINARYNAME}" "/debug"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

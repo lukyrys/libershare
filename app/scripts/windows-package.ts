@@ -13,6 +13,8 @@ const names = packageNames(product, 'windows', arch);
 const backend = resolve(import.meta.dir, '../../backend/build');
 const hash = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 const thumbprint = process.env['WINDOWS_CERTIFICATE_THUMBPRINT']?.replaceAll(' ', '');
+// Git Bash puts GNU tar first in PATH, which takes the drive letter for a remote host.
+const tar = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'tar.exe');
 const sevenZip = Bun.which('7z') ?? join(process.env['ProgramFiles'] ?? 'C:\\Program Files', '7-Zip', '7z.exe');
 
 function run(args: string[], env = process.env): void {
@@ -20,10 +22,13 @@ function run(args: string[], env = process.env): void {
 	if (result.exitCode !== 0) throw Error(`${args[0]} could not verify package: ${result.stderr.toString()}`);
 }
 
+// Windows PowerShell started below PowerShell 7 inherits its module path and cannot load Get-AuthenticodeSignature.
+const powershell = Bun.which('pwsh.exe') ?? 'powershell.exe';
+
 function verifySignature(file: string): void {
 	if (!thumbprint) return;
 	const check = "$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:LISH_SIGNED_FILE; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Thumbprint -ne $env:LISH_SIGNER) { throw 'Unexpected Authenticode signature' }";
-	run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', check], { ...process.env, LISH_SIGNER: thumbprint, LISH_SIGNED_FILE: file });
+	run([powershell, '-NoProfile', '-NonInteractive', '-Command', check], { ...process.env, LISH_SIGNER: thumbprint, LISH_SIGNED_FILE: file });
 }
 
 function files(dir: string): string[] {
@@ -78,7 +83,7 @@ for (const format of formats) {
 	const dir = mkdtempSync(join(tmpdir(), 'lish-win-'));
 	try {
 		if (format === 'zip') {
-			run(['tar.exe', '-xf', file, '-C', dir]);
+			run([tar, '-xf', file, '-C', dir]);
 		} else {
 			verifySignature(file);
 			if (!existsSync(sevenZip)) throw Error('7-Zip is required to verify Windows installers');

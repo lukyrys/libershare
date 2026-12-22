@@ -166,36 +166,37 @@ echo !OS_LIST! | findstr /i "all" >nul && set "OS_LIST=linux windows macos"
 rem Note: target 'all' is expanded per-OS in the build loop
 rem Note: FORMAT_LIST 'all' is expanded per-OS in the build loop
 
-rem ─── Validate formats for each requested OS ──────────────────────────────
+rem ─── Match formats with the requested OSes ───────────────────────────────
 
-for %%o in (!OS_LIST!) do (
-    for %%f in (!FORMAT_LIST!) do (
-        set "_fmt_ok=0"
-        if "%%f"=="all" set "_fmt_ok=1"
-        if "%%f"=="zip" set "_fmt_ok=1"
-        if "%%o"=="linux" (
-            if "%%f"=="deb" set "_fmt_ok=1"
-            if "%%f"=="rpm" set "_fmt_ok=1"
-            if "%%f"=="pacman" set "_fmt_ok=1"
-            if "%%f"=="appimage" set "_fmt_ok=1"
-        )
-        if "%%o"=="windows" (
-            if "%%f"=="nsis" set "_fmt_ok=1"
-            if "%%f"=="msi" set "_fmt_ok=1"
-        )
-        if "%%o"=="macos" (
-            if "%%f"=="dmg" set "_fmt_ok=1"
-        )
-        if "!_fmt_ok!"=="0" (
-            echo Error: Format '%%f' is not valid for OS '%%o'
-            exit /b 1
-        )
+for %%f in (!FORMAT_LIST!) do (
+    set "_fmt_ok=0"
+    for %%o in (!OS_LIST!) do (
+        call :resolve_formats_for_os "%%o" "%%f" _os_fmts
+        if defined _os_fmts set "_fmt_ok=1"
+    )
+    if "!_fmt_ok!"=="0" (
+        echo Error: Format '%%f' is not valid for any requested OS
+        exit /b 1
     )
 )
+rem An OS that none of the requested formats belongs to has nothing to package, so do not compile it.
+set "_os_with_formats="
+for %%o in (!OS_LIST!) do (
+    call :resolve_formats_for_os "%%o" "!FORMAT_LIST!" _os_fmts
+    if defined _os_fmts (
+        set "_os_with_formats=!_os_with_formats! %%o"
+    ) else (
+        echo Skipping %%o: no requested format is for this OS
+    )
+)
+set "OS_LIST=!_os_with_formats!"
 
 rem ─── Detect host ──────────────────────────────────────────────────────────
 
 set "HOST_OS=windows"
+rem Windows PowerShell started below PowerShell 7 inherits its module path and cannot load the signing cmdlets.
+set "SIGN_POWERSHELL=powershell.exe"
+where pwsh.exe >nul 2>&1 && set "SIGN_POWERSHELL=pwsh.exe"
 if "%PROCESSOR_ARCHITECTURE%"=="AMD64" ( set "HOST_ARCH=x86_64" ) else (
     if "%PROCESSOR_ARCHITECTURE%"=="ARM64" ( set "HOST_ARCH=aarch64" ) else (
         set "HOST_ARCH=x86_64"
@@ -248,22 +249,34 @@ echo === Docker Desktop is ready ===
 rem ─── Build Docker image ──────────────────────────────────────────────────
 
 set "DOCKER_IMAGE=libershare-builder"
+rem The image is labelled with its Dockerfile's hash, so an edited Dockerfile (e.g. a new Bun pin)
+rem is never silently served by an image built from an older one.
+set "_dockerfile_sum="
+set "_image_sum="
+if "!_NEEDS_DOCKER!"=="1" (
+    for /f "skip=1 delims=" %%h in ('certutil -hashfile "!SCRIPT_DIR!Dockerfile" SHA256') do if not defined _dockerfile_sum set "_dockerfile_sum=%%h"
+    if not defined _dockerfile_sum (
+        echo Error: Cannot hash the Dockerfile.
+        exit /b 1
+    )
+    for /f "delims=" %%h in ('docker image inspect -f "{{index .Config.Labels `org.libershare.dockerfile-sha256`}}" "!DOCKER_IMAGE!" 2^>nul') do set "_image_sum=%%h"
+)
 if "!_NEEDS_DOCKER!"=="1" (
     if "!DOCKER_REBUILD!"=="1" (
         echo === Rebuilding Docker image ^(--docker-rebuild^) ===
         docker rmi "!DOCKER_IMAGE!" 2>nul
-        docker build --network=host --no-cache -t "!DOCKER_IMAGE!" "!SCRIPT_DIR!."
+        docker build --network=host --no-cache --label "org.libershare.dockerfile-sha256=!_dockerfile_sum!" -t "!DOCKER_IMAGE!" "!SCRIPT_DIR!."
         if errorlevel 1 (
             echo Error: Docker image build failed. Cannot continue with Linux builds.
             set "_NEEDS_DOCKER=0"
         )
     ) else (
-        docker image inspect "!DOCKER_IMAGE!" >nul 2>&1 && (
+        if "!_image_sum!"=="!_dockerfile_sum!" (
             echo === Docker image !DOCKER_IMAGE! already exists ^(cached^) ===
-        ) || (
-            echo === Building Docker image ===
+        ) else (
+            echo === Building Docker image ^(missing or its Dockerfile changed^) ===
             echo     ^(first build may take a long time^)
-            docker build --network=host -t "!DOCKER_IMAGE!" "!SCRIPT_DIR!."
+            docker build --network=host --label "org.libershare.dockerfile-sha256=!_dockerfile_sum!" -t "!DOCKER_IMAGE!" "!SCRIPT_DIR!."
             if errorlevel 1 (
                 echo Error: Docker image build failed. Cannot continue with Linux builds.
                 set "_NEEDS_DOCKER=0"
@@ -296,6 +309,7 @@ rem ─── Build tracking ─────────────────
 set "_build_ok="
 set "_build_fail="
 set "_build_skip="
+set "_build_kept="
 set "_build_count=0"
 set "_fail_count=0"
 set "_skip_count=0"
@@ -382,12 +396,13 @@ for %%o in (!OS_LIST!) do (
                         set /a _build_count+=1
                         set "_fmt_status=fail"
                         findstr /b /c:"OK %%f" "!_results_file!" >nul 2>&1 && set "_fmt_status=ok"
-                        findstr /b /c:"SKIP %%f" "!_results_file!" >nul 2>&1 && set "_fmt_status=skip"
+                        rem A target is published only as a whole.
+                        if "!_fmt_status!"=="ok" if not "!_rc!"=="0" set "_fmt_status=kept"
                         if "!_fmt_status!"=="ok" (
                             set "_build_ok=!_build_ok! !_os!/!_target!/%%f"
-                        ) else if "!_fmt_status!"=="skip" (
-                            set "_build_skip=!_build_skip! !_os!/!_target!/%%f"
-                            set /a _skip_count+=1
+                        ) else if "!_fmt_status!"=="kept" (
+                            set "_build_kept=!_build_kept! !_os!/!_target!/%%f"
+                            set /a _fail_count+=1
                         ) else (
                             set "_build_fail=!_build_fail! !_os!/!_target!/%%f"
                             set /a _fail_count+=1
@@ -444,6 +459,11 @@ if not "!_build_ok!"=="" (
 if not "!_build_fail!"=="" (
     echo   Failed:
     for %%f in (!_build_fail!) do echo     - %%f
+)
+
+if not "!_build_kept!"=="" (
+    echo   Built but not published, because another step of the same target failed ^(see .stage-* in the output^):
+    for %%s in (!_build_kept!) do echo     - %%s
 )
 
 if not "!_build_skip!"=="" (
@@ -723,8 +743,6 @@ if exist build rmdir /s /q build
 call bun i --frozen-lockfile
 if errorlevel 1 ( endlocal & exit /b 1 )
 mkdir build
-set "SIGN_POWERSHELL=powershell.exe"
-where pwsh.exe >nul 2>&1 && set "SIGN_POWERSHELL=pwsh.exe"
 call bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-package-json --no-compile-autoload-tsconfig --target !BUN_TGT! src/network-helper.ts src/native/worker-runtime.ts src/system-network-corewlan-worker.js --define LISH_NATIVE_WORKER_ENTRY=\"./native/worker-runtime.ts\" --define LISH_COREWLAN_WORKER_ENTRY=\"./system-network-corewlan-worker.js\" --outfile build\lish-network-helper.exe
 if errorlevel 1 ( endlocal & exit /b 1 )
 call bun scripts\set-windows-gui-subsystem.ts build\lish-network-helper.exe
@@ -784,7 +802,7 @@ if exist "!ZIP_STAGING!" rmdir /s /q "!ZIP_STAGING!"
 mkdir "!ZIP_STAGING!" || exit /b 1
 copy /y "!BUILD_RELEASE_DIR!\!PRODUCT_NAME!.exe" "!ZIP_STAGING!\!PRODUCT_NAME!.exe" >nul || exit /b 1
 if defined WINDOWS_CERTIFICATE_THUMBPRINT (
-    powershell.exe -NoProfile -NonInteractive -File "!ROOT_DIR!\backend\scripts\sign-windows-binary.ps1" -Path "!ZIP_STAGING!\!PRODUCT_NAME!.exe" -Thumbprint "!WINDOWS_CERTIFICATE_THUMBPRINT!"
+    "!SIGN_POWERSHELL!" -NoProfile -NonInteractive -File "!ROOT_DIR!\backend\scripts\sign-windows-binary.ps1" -Path "!ZIP_STAGING!\!PRODUCT_NAME!.exe" -Thumbprint "!WINDOWS_CERTIFICATE_THUMBPRINT!"
     if errorlevel 1 exit /b 1
 )
 copy /y "!ROOT_DIR!\backend\build\lish-backend.exe" "!ZIP_STAGING!\lish-backend.exe" >nul || exit /b 1

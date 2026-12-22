@@ -9,7 +9,7 @@ use futures_util::future::{AbortHandle, Abortable};
 use serde::Serialize;
 use std::{
 	path::{Path, PathBuf},
-	sync::Mutex,
+	sync::{mpsc, Mutex},
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, State, Url, WebviewWindow};
@@ -19,6 +19,7 @@ use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 const DAY: Duration = Duration::from_secs(86_400);
 const RETRY: Duration = Duration::from_secs(3600);
 const MANUAL_LIMIT: Duration = Duration::from_secs(60);
+const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -76,6 +77,16 @@ impl Policy {
 	}
 }
 
+/// What the last check left behind. Only a kept result lets the next automatic check wait a day.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Outcome {
+	#[default]
+	Kept,
+	Failed,
+	Discarded,
+}
+
+#[derive(Clone)]
 struct Offer {
 	update: Update,
 	filename: String,
@@ -90,7 +101,12 @@ struct Inner {
 	check: Option<AbortHandle>,
 	download: Option<AbortHandle>,
 	attempt: Option<Instant>,
+	outcome: Outcome,
 	offer: Option<Offer>,
+	/// The offer being downloaded, to be offered again when the user cancels.
+	claimed: Option<Offer>,
+	/// The record of a finished update could not be deleted yet.
+	leftover: bool,
 }
 
 pub struct Updates {
@@ -131,13 +147,26 @@ impl Updates {
 impl Inner {
 	fn checked(&mut self, candidate: manifest::Candidate, dir: &Path) {
 		let stamp = now_ms();
+		self.outcome = Outcome::Kept;
 		self.status.state = "ok";
 		self.status.checked_at = Some(stamp);
 		self.status.notes = candidate.notes;
 		self.offer = candidate.package.map(|(update, filename)| Offer { update, filename, issued: Instant::now() });
-		self.status.offer_id = self.offer.as_ref().map(|_| format!("{}-{stamp}-{}", std::process::id(), self.status.revision));
+		self.status.offer_id = self.offer.as_ref().map(|_| self.next_offer_id());
 		let _ = recovery::save_cache(dir, &candidate.version, stamp);
 		self.status.latest_version = Some(candidate.version);
+	}
+
+	fn next_offer_id(&self) -> String {
+		format!("{}-{}-{}", std::process::id(), now_ms(), self.status.revision)
+	}
+
+	fn cancelled(&mut self) {
+		self.offer = self.claimed.take();
+		self.status.offer_id = self.offer.as_ref().map(|_| self.next_offer_id());
+		self.status.state = "ok";
+		self.status.received = 0;
+		self.status.total = None;
 	}
 
 	// Work in progress or an unconfirmed update leaves no room for another check.
@@ -148,17 +177,32 @@ impl Inner {
 			|| (self.status.recovery == Some("failed") && !(manual && self.status.error == Some(Failure::Install)))
 	}
 
-	fn checking_allowed(&self, manual: bool) -> bool {
+	fn discard(&mut self) {
+		self.outcome = Outcome::Discarded;
+		self.offer = None;
+		self.claimed = None;
+		self.status.offer_id = None;
+	}
+
+	fn leave_recovery(&mut self) {
+		self.status.recovery = None;
+		self.status.expected_version = None;
+		self.status.error = None;
+	}
+
+	fn checking_allowed(&self, manual: bool, now: Instant) -> bool {
 		if self.occupied(manual) {
 			return false;
 		}
 		if manual {
-			return self.attempt.is_none_or(|t| t.elapsed() >= MANUAL_LIMIT);
+			// Without a result to show again, a refused check would look like a dead button.
+			return self.outcome == Outcome::Discarded
+				|| self.attempt.is_none_or(|t| now.duration_since(t) >= MANUAL_LIMIT);
 		}
-		if self.timer.is_none() || self.attempt.is_some_and(|t| t.elapsed() < RETRY) {
+		if self.timer.is_none() || self.attempt.is_some_and(|t| now.duration_since(t) < RETRY) {
 			return false;
 		}
-		self.status.checked_at.is_none_or(|checked| {
+		self.outcome != Outcome::Kept || self.status.checked_at.is_none_or(|checked| {
 			let now = now_ms();
 			now < checked || now - checked >= DAY.as_millis() as u64
 		})
@@ -176,6 +220,7 @@ impl Inner {
 			self.status.offer_id = None;
 			return Err("UPDATE_EXPIRED".into());
 		}
+		self.claimed = Some(offer.clone());
 		Ok(offer)
 	}
 }
@@ -202,8 +247,9 @@ pub fn app_update_configure(app: AppHandle, window: WebviewWindow, enabled: bool
 			check.abort();
 		}
 		if inner.download.is_none() && !matches!(inner.status.state, "stopping" | "installing") {
-			inner.offer = None;
-			inner.status.offer_id = None;
+			if inner.attempt.is_some() {
+				inner.discard();
+			}
 			inner.status.state = "disabled";
 		}
 	} else if inner.timer.is_none() {
@@ -233,7 +279,7 @@ async fn check(app: &AppHandle, manual: bool) -> Result<Status, String> {
 	let (handle, reg) = AbortHandle::new_pair();
 	{
 		let mut inner = updates.inner.lock().unwrap();
-		if !inner.checking_allowed(manual) {
+		if !inner.checking_allowed(manual, Instant::now()) {
 			// A manual check repeated within the limit keeps the last result, as on the server.
 			if !manual || inner.check.is_some() || !inner.occupied(manual) {
 				return Ok(inner.status.clone());
@@ -243,8 +289,7 @@ async fn check(app: &AppHandle, manual: bool) -> Result<Status, String> {
 		inner.attempt = Some(Instant::now());
 		inner.check = Some(handle.clone());
 		if inner.status.recovery == Some("failed") {
-			inner.status.recovery = None;
-			inner.status.expected_version = None;
+			inner.leave_recovery();
 		}
 		inner.offer = None;
 		inner.status.state = "checking";
@@ -261,6 +306,7 @@ async fn check(app: &AppHandle, manual: bool) -> Result<Status, String> {
 	match result.map_err(|_| "UPDATE_CANCELLED")? {
 		Ok(candidate) => inner.checked(candidate, &updates.dir),
 		Err(error) => {
+			inner.outcome = Outcome::Failed;
 			inner.status.state = "error";
 			inner.status.error = Some(error);
 		}
@@ -293,10 +339,7 @@ pub fn app_update_cancel(app: AppHandle, window: WebviewWindow, offer_id: String
 		return Err("UPDATE_EXPIRED".into());
 	}
 	inner.download.take().ok_or("UPDATE_BUSY")?.abort();
-	inner.status.state = "ok";
-	inner.status.offer_id = None;
-	inner.status.received = 0;
-	inner.status.total = None;
+	inner.cancelled();
 	Ok(Updates::publish(&app, &mut inner))
 }
 
@@ -304,7 +347,7 @@ async fn download(app: &AppHandle, offer: Offer, id: &str) -> Result<manifest::V
 	let updates = app.state::<Updates>();
 	let mut last = Instant::now();
 	let data = manifest::bounded_get(
-		&offer.update.download_url, manifest::PACKAGE_LIMIT, Duration::from_secs(900),
+		&offer.update.download_url, manifest::PACKAGE_LIMIT, None,
 		|received, total| {
 			if last.elapsed() < Duration::from_millis(150) && Some(received as u64) != total {
 				return;
@@ -356,7 +399,14 @@ pub async fn app_update_install(app: AppHandle, window: WebviewWindow, offer_id:
 		if updates.policy.as_ref().and_then(|p| p.target.as_ref()).is_none() {
 			return Err("UPDATE_UNAVAILABLE".into());
 		}
-		let offer = inner.consume(&offer_id, Instant::now())?;
+		let offer = match inner.consume(&offer_id, Instant::now()) {
+			Ok(offer) => offer,
+			Err(error) => {
+				// An expired offer is gone now, so the window must stop showing it.
+				Updates::publish(&app, &mut inner);
+				return Err(error);
+			}
+		};
 		inner.download = Some(abort.clone());
 		inner.status.state = "downloading";
 		inner.status.received = 0;
@@ -371,9 +421,15 @@ pub async fn app_update_install(app: AppHandle, window: WebviewWindow, offer_id:
 			return Ok(inner.status.clone());
 		}
 		inner.download = None;
-		inner.status.offer_id = None;
+		inner.discard();
 		let result = result.map_err(|_| "UPDATE_CANCELLED")?;
-		let data = match result {
+		let prepared = result.and_then(|data| {
+			recovery::prepare(&updates.dir, data.version(), || {
+				bridge.update_readiness() == Ok((true, true)) && app.state::<Lifecycle>().begin_update()
+			})?;
+			Ok(data)
+		});
+		let data = match prepared {
 			Ok(data) => data,
 			Err(error) => {
 				inner.status.state = "error";
@@ -381,12 +437,8 @@ pub async fn app_update_install(app: AppHandle, window: WebviewWindow, offer_id:
 				return Ok(Updates::publish(&app, &mut inner));
 			}
 		};
-		if bridge.update_readiness() != Ok((true, true)) || !app.state::<Lifecycle>().begin_update() {
-			inner.status.state = "error";
-			inner.status.error = Some(Failure::Backend);
-			Updates::publish(&app, &mut inner);
-			return Err("UPDATE_BUSY".into());
-		}
+		// The new record has replaced the old one and must stay.
+		inner.leftover = false;
 		inner.status.state = "stopping";
 		Updates::publish(&app, &mut inner);
 		data
@@ -400,7 +452,6 @@ pub async fn app_update_install(app: AppHandle, window: WebviewWindow, offer_id:
 fn install_verified(
 	verified: manifest::Verified,
 	lifecycle: &Lifecycle,
-	dir: &Path,
 	shutdown: impl FnOnce() -> i32,
 	ready: impl FnOnce(),
 	handoff: impl FnOnce(manifest::Verified),
@@ -408,7 +459,6 @@ fn install_verified(
 	if shutdown() != 0 {
 		return Err(Failure::Backend);
 	}
-	recovery::record(dir, verified.version()).map_err(|_| Failure::Storage)?;
 	ready();
 	if lifecycle.handoff() {
 		handoff(verified);
@@ -416,14 +466,28 @@ fn install_verified(
 	Ok(())
 }
 
+// The window-state plugin holds its lock while it asks the main thread about the window, and that
+// thread needs the same lock when the window moves. On any other thread they can block each other.
+fn save_window(app: &AppHandle) {
+	let (done, saved) = mpsc::channel();
+	let handle = app.clone();
+	let queued = app.run_on_main_thread(move || {
+		let _ = handle.save_window_state(StateFlags::all());
+		let _ = done.send(());
+	});
+	if queued.is_ok() {
+		let _ = saved.recv_timeout(SAVE_TIMEOUT);
+	}
+}
+
 fn install(app: &AppHandle, bridge: BackendBridge, verified: manifest::Verified) {
 	let updates = app.state::<Updates>();
 	let lifecycle = app.state::<Lifecycle>();
-	let _ = app.save_window_state(StateFlags::all());
+	save_window(app);
 	#[cfg(windows)]
 	let env = app.env();
 	let outcome = install_verified(
-		verified, &lifecycle, &updates.dir,
+		verified, &lifecycle,
 		|| bridge.finish_shutdown(),
 		|| {
 			let mut inner = updates.inner.lock().unwrap();
@@ -458,8 +522,75 @@ pub fn app_update_retry(app: AppHandle, window: WebviewWindow) -> Result<(), Str
 	app.state::<Lifecycle>().request(&app, Action::Relaunch)
 }
 
+/// The user keeps the running version, so a failed update no longer holds back other checks.
+#[tauri::command]
+pub fn app_update_continue(app: AppHandle, window: WebviewWindow) -> Result<Status, String> {
+	require_main(&window)?;
+	let updates = app.state::<Updates>();
+	let mut inner = updates.inner.lock().unwrap();
+	// A late confirmation may have settled it in the meantime.
+	if inner.status.recovery != Some("failed") {
+		return Ok(inner.status.clone());
+	}
+	inner.leave_recovery();
+	Ok(Updates::publish(&app, &mut inner))
+}
+
 #[tauri::command]
 pub fn app_update_confirm(app: AppHandle, window: WebviewWindow, server_version: String) -> Result<Status, String> {
 	require_main(&window)?;
 	app.state::<Updates>().confirm(&app, &server_version)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn checked_inner(now: Instant) -> Inner {
+		let mut inner = Inner::default();
+		inner.timer = Some(tauri::async_runtime::spawn(async {}));
+		inner.status.state = "ok";
+		inner.status.checked_at = Some(now_ms());
+		inner.attempt = Some(now);
+		inner
+	}
+
+	#[test]
+	fn only_a_kept_result_waits_a_day_for_the_next_automatic_check() {
+		let now = Instant::now();
+		let mut inner = checked_inner(now);
+		assert!(!inner.checking_allowed(false, now + RETRY));
+		for outcome in [Outcome::Failed, Outcome::Discarded] {
+			inner.outcome = outcome;
+			assert!(!inner.checking_allowed(false, now + RETRY - Duration::from_secs(1)));
+			assert!(inner.checking_allowed(false, now + RETRY));
+		}
+	}
+
+	#[test]
+	fn a_manual_check_repeats_at_once_when_the_last_result_is_gone() {
+		let now = Instant::now();
+		let mut inner = checked_inner(now);
+		assert!(!inner.checking_allowed(true, now));
+		inner.outcome = Outcome::Failed;
+		assert!(!inner.checking_allowed(true, now));
+		assert!(inner.checking_allowed(true, now + MANUAL_LIMIT));
+		inner.status.offer_id = Some("1".into());
+		inner.discard();
+		assert!(inner.status.offer_id.is_none());
+		assert!(inner.checking_allowed(true, now));
+	}
+
+	#[test]
+	fn automatic_checks_go_on_after_the_user_leaves_a_failed_update_behind() {
+		let now = Instant::now();
+		let mut inner = checked_inner(now);
+		inner.outcome = Outcome::Failed;
+		inner.status.recovery = Some("failed");
+		inner.status.expected_version = Some("1.10.0".into());
+		inner.status.error = Some(Failure::Install);
+		assert!(!inner.checking_allowed(false, now + RETRY));
+		inner.leave_recovery();
+		assert!(inner.checking_allowed(false, now + RETRY));
+	}
 }

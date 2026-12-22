@@ -68,7 +68,7 @@ Options:
 
   --format    Output package formats (combinable):
                 Linux:   deb, rpm, pacman, appimage, zip
-                Windows: nsis, msi, zip
+                Windows: nsis, zip (msi only with build.bat on Windows)
                 macOS:   dmg, zip
                 all (= all valid formats for chosen OS)
               Default: all (= all valid formats for chosen OS)
@@ -481,7 +481,6 @@ docker_inner_build() {
 	# We use --config with bundle.targets instead of --bundles because Tauri CLI
 	# filters --bundles by host OS (Linux host rejects 'nsis', 'dmg').
 	TAURI_BUNDLE_TARGETS=""
-	SKIPPED_FORMATS=""
 	MAKE_ZIP=0
 	MAKE_DEB=0
 	MAKE_RPM=0
@@ -494,17 +493,7 @@ docker_inner_build() {
 		rpm) MAKE_RPM=1 ;;
 		pacman) MAKE_PACMAN=1 ;;
 		appimage) MAKE_APPIMAGE=1 ;;
-		msi)
-			if [ "$DOCKER_INNER" = 1 ]; then
-				# The default cross build only includes supported formats. Explicit MSI must fail.
-				case "$FORMAT_LIST" in
-				*all*) echo "MSI requires Windows and is not part of the default Docker build" ;;
-				*) SKIPPED_FORMATS="$SKIPPED_FORMATS msi" ;;
-				esac
-			else
-				TAURI_BUNDLE_TARGETS="$TAURI_BUNDLE_TARGETS msi"
-			fi
-			;;
+		msi) echo "MSI requires Windows and is not part of the Docker build" ;;
 		*) TAURI_BUNDLE_TARGETS="$TAURI_BUNDLE_TARGETS $fmt" ;;
 		esac
 	done
@@ -539,7 +528,6 @@ docker_inner_build() {
 	[ "$MAKE_PACMAN" = "1" ] && _all_expected_formats="$_all_expected_formats pacman"
 	[ "$MAKE_APPIMAGE" = "1" ] && _all_expected_formats="$_all_expected_formats appimage"
 	[ "$MAKE_ZIP" = "1" ] && _all_expected_formats="$_all_expected_formats zip"
-	for _sf in $SKIPPED_FORMATS; do _all_expected_formats="$_all_expected_formats $_sf"; done
 	_all_expected_formats=$(echo $_all_expected_formats) # trim leading space
 
 	# ── Output directory (needed for results file before build starts) ──
@@ -551,7 +539,6 @@ docker_inner_build() {
 
 	BUILD_RESULTS_FILE="$OUTPUT_DIR/.build-results-${BUILD_OS}-${BUILD_ARCH}"
 	echo "EXPECTED $_all_expected_formats" >"$BUILD_RESULTS_FILE"
-	for _sf in $SKIPPED_FORMATS; do echo "SKIP $_sf" >>"$BUILD_RESULTS_FILE"; done
 	_inner_fail=0
 
 	PACKAGES="$SCRIPT_DIR/scripts/package-output.ts"
@@ -611,14 +598,13 @@ docker_inner_build() {
 		fi
 	fi
 
-	bun "$PACKAGES" finish "$BUILD_OS" "$BUILD_ARCH" $_all_expected_formats
 	if [ "$_inner_fail" != "0" ]; then
 		echo "=== Build PARTIAL: OS=$BUILD_OS ARCH=$BUILD_ARCH (some formats failed, total $(elapsed_since $BUILD_TOTAL_START)) ==="
-	else
-		echo "=== Build complete: OS=$BUILD_OS ARCH=$BUILD_ARCH (total $(elapsed_since $BUILD_TOTAL_START)) ==="
+		exit 1
 	fi
+	bun "$PACKAGES" finish "$BUILD_OS" "$BUILD_ARCH" $_all_expected_formats
+	echo "=== Build complete: OS=$BUILD_OS ARCH=$BUILD_ARCH (total $(elapsed_since $BUILD_TOTAL_START)) ==="
 	echo "Output: $OUTPUT_DIR/"
-	if [ "$_inner_fail" != "0" ]; then exit 1; fi
 }
 
 # ─── Docker inner mode ──────────────────────────────────────────────────────
@@ -742,8 +728,13 @@ HOST_ARCH=$(detect_host_arch)
 # individual commands die with "permission denied" partway through.
 if [ "$HOST_OS" = "linux" ] && [ "$(id -u)" != "0" ]; then
 	echo "Error: This script must be run as root on Linux."
+	# sudo drops the environment, and without these the build would quietly make something else.
+	_keep=""
+	for _name in LISH_UPDATE_MODE WINDOWS_CERTIFICATE_PFX WINDOWS_CERTIFICATE_PASSWORD; do
+		[ -z "$(printenv "$_name")" ] || _keep="$_keep,$_name"
+	done
 	echo "Re-run it with sudo:"
-	echo "    sudo ./build.sh $*"
+	echo "    sudo ${_keep:+--preserve-env=${_keep#,} }./build.sh $*"
 	exit 1
 fi
 
@@ -766,12 +757,23 @@ case "$OS_LIST" in
 esac
 for _requested in $FORMAT_LIST; do
 	[ "$_requested" = all ] && continue
+	[ "$_requested" != msi ] || { echo "MSI packages require Windows. Build them there with build.bat." >&2; exit 1; }
 	_supported=0
 	for _os in $OS_LIST; do
 		case " $(expand_formats_for_os "$_os") " in *" $_requested "*) _supported=1 ;; esac
 	done
 	[ "$_supported" = 1 ] || { echo "Unsupported format: $_requested" >&2; exit 1; }
 done
+# An OS that none of the requested formats belongs to has nothing to package, so do not compile it.
+_os_with_formats=""
+for _os in $OS_LIST; do
+	if [ -n "$(resolve_formats_for_os "$_os" "$FORMAT_LIST")" ]; then
+		_os_with_formats="$_os_with_formats $_os"
+	else
+		echo "Skipping $_os: no requested format is for this OS"
+	fi
+done
+OS_LIST="$_os_with_formats"
 # Note: target 'all' is expanded per-OS in the build loop
 
 # Check Docker availability (needed for non-macOS builds)
@@ -807,6 +809,7 @@ done
 _build_ok=""
 _build_fail=""
 _build_skip=""
+_build_kept=""
 _build_count=0
 _fail_count=0
 _skip_count=0
@@ -902,10 +905,13 @@ for os in $OS_LIST; do
 			for _fmt in $_expected; do
 				_build_count=$((_build_count + 1))
 				if grep -q "^OK $_fmt$" "$_results_file"; then
-					_build_ok="${_build_ok} ${os}/${target}/${_fmt}"
-				elif grep -q "^SKIP $_fmt$" "$_results_file"; then
-					_build_skip="${_build_skip} ${os}/${target}/${_fmt}"
-					_skip_count=$((_skip_count + 1))
+					# A target is published only as a whole.
+					if [ "$_rc" = 0 ]; then
+						_build_ok="${_build_ok} ${os}/${target}/${_fmt}"
+					else
+						_build_kept="${_build_kept} ${os}/${target}/${_fmt}"
+						_fail_count=$((_fail_count + 1))
+					fi
 				else
 					_build_fail="${_build_fail} ${os}/${target}/${_fmt}"
 					_fail_count=$((_fail_count + 1))
@@ -950,6 +956,13 @@ if [ -n "$_build_fail" ]; then
 	echo "  Failed:"
 	for _f in $_build_fail; do
 		echo "    - $_f"
+	done
+fi
+
+if [ -n "$_build_kept" ]; then
+	echo "  Built but not published, because another step of the same target failed (see .stage-* in the output):"
+	for _k in $_build_kept; do
+		echo "    - $_k"
 	done
 fi
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { get } from 'svelte/store';
 	import { t } from '../../scripts/language.ts';
 	import { activateArea, activeArea } from '../../scripts/areas.ts';
@@ -13,10 +13,44 @@
 	import Button from '../Buttons/Button.svelte';
 	import ButtonBar from '../Buttons/ButtonBar.svelte';
 
-	const previous = get(activeArea);
-	createNavArea(() => ({ areaID: 'update-dialog', position: LAYOUT.content, activate: true, trap: true, onBack: dismissUpdate }));
+	const areaID = 'update-dialog';
+	let previous = get(activeArea);
+	createNavArea(() => ({ areaID, position: LAYOUT.content, activate: true, trap: true, onBack: dismissUpdate }));
+	const typingPause = 1000;
+	let typing: ReturnType<typeof setTimeout> | undefined;
+	// The dialog can open in the middle of a word. A space or Enter meant for the text must not answer it.
+	function ignoreTyping(event?: KeyboardEvent): void {
+		event?.preventDefault();
+		event?.stopImmediatePropagation();
+		clearTimeout(typing);
+		typing = setTimeout(acceptKeys, typingPause);
+	}
+	function acceptKeys(): void {
+		clearTimeout(typing);
+		window.removeEventListener('keydown', ignoreTyping, true);
+	}
+	onMount(() => {
+		const field = document.activeElement;
+		if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
+			field.blur();
+			window.addEventListener('keydown', ignoreTyping, true);
+			ignoreTyping();
+		}
+		// A page that mounts or finishes loading under the dialog activates itself. Take the input back
+		// and leave it to that page once the dialog closes.
+		const release = activeArea.subscribe(area => {
+			if (area === areaID) return;
+			if (area) previous = area;
+			activateArea(areaID);
+		});
+		return () => {
+			release();
+			acceptKeys();
+		};
+	});
 	onDestroy(() => {
-		if (previous) queueMicrotask(() => activateArea(previous));
+		const area = previous;
+		if (area) queueMicrotask(() => activateArea(area));
 	});
 	let busy = $derived($transferStats.downloadPeers > 0 || $transferStats.uploadPeers > 0 || $downloads.some(d => ['downloading', 'uploading', 'downloading-uploading', 'moving', 'allocating', 'verifying'].includes(d.status)));
 </script>
