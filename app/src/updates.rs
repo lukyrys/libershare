@@ -46,6 +46,10 @@ pub struct Status {
 	recovery: Option<&'static str>,
 	expected_version: Option<String>,
 	error: Option<Failure>,
+	/// What the installer said when it failed, in the language of the system.
+	reason: Option<String>,
+	/// The app will not start again after the running update.
+	quitting: bool,
 }
 
 struct Policy {
@@ -97,6 +101,8 @@ struct Offer {
 struct Inner {
 	status: Status,
 	startup: Option<recovery::Startup>,
+	/// The last preference from the window, none before the first one.
+	enabled: Option<bool>,
 	timer: Option<tauri::async_runtime::JoinHandle<()>>,
 	check: Option<AbortHandle>,
 	download: Option<AbortHandle>,
@@ -144,6 +150,17 @@ impl Updates {
 	}
 }
 
+impl Updates {
+	/// Tell the user that the app stays closed once the running installation ends.
+	pub fn closing(&self, app: &AppHandle) {
+		let mut inner = self.inner.lock().unwrap();
+		if !inner.status.quitting {
+			inner.status.quitting = true;
+			Self::publish(app, &mut inner);
+		}
+	}
+}
+
 impl Inner {
 	fn checked(&mut self, candidate: manifest::Candidate, dir: &Path) {
 		let stamp = now_ms();
@@ -184,10 +201,31 @@ impl Inner {
 		self.status.offer_id = None;
 	}
 
+	// A reloaded window repeats its preference. Only a change may throw away what a manual check found.
+	fn disable(&mut self) -> bool {
+		if self.enabled.replace(false) == Some(false) {
+			return false;
+		}
+		if let Some(timer) = self.timer.take() {
+			timer.abort();
+		}
+		if let Some(check) = self.check.take() {
+			check.abort();
+		}
+		if self.download.is_none() && !matches!(self.status.state, "stopping" | "installing") {
+			if self.attempt.is_some() {
+				self.discard();
+			}
+			self.status.state = "disabled";
+		}
+		true
+	}
+
 	fn leave_recovery(&mut self) {
 		self.status.recovery = None;
 		self.status.expected_version = None;
 		self.status.error = None;
+		self.status.reason = None;
 	}
 
 	fn checking_allowed(&self, manual: bool, now: Instant) -> bool {
@@ -240,19 +278,11 @@ pub fn app_update_configure(app: AppHandle, window: WebviewWindow, enabled: bool
 		return Ok(inner.status.clone());
 	}
 	if !enabled {
-		if let Some(timer) = inner.timer.take() {
-			timer.abort();
-		}
-		if let Some(check) = inner.check.take() {
-			check.abort();
-		}
-		if inner.download.is_none() && !matches!(inner.status.state, "stopping" | "installing") {
-			if inner.attempt.is_some() {
-				inner.discard();
-			}
-			inner.status.state = "disabled";
+		if !inner.disable() {
+			return Ok(inner.status.clone());
 		}
 	} else if inner.timer.is_none() {
+		inner.enabled = Some(true);
 		if inner.status.state == "disabled" {
 			inner.status.state = if inner.status.checked_at.is_some() { "ok" } else { "unknown" };
 		}
@@ -374,13 +404,12 @@ async fn download(app: &AppHandle, offer: Offer, id: &str) -> Result<manifest::V
 	let dir = updates.dir.clone();
 	let app = app.clone();
 	tauri::async_runtime::spawn_blocking(move || {
-		let required = data.len() as u64 * 2;
+		let size = data.len() as u64;
 		let verified = manifest::verify(offer.update, &offer.filename, data)?;
-		manifest::space(&std::env::temp_dir(), required)?;
-		manifest::space(exe.parent().ok_or(Failure::Storage)?, required)?;
-		tempfile::NamedTempFile::new().map_err(|_| Failure::Storage)?;
 		tempfile::NamedTempFile::new_in(dir).map_err(|_| Failure::Storage)?;
-		manifest::Target::detect(&app).ok_or(Failure::Storage)?;
+		let target = manifest::Target::detect(&app).ok_or(Failure::Storage)?;
+		let cache = app.path().cache_dir().ok();
+		target.room(exe.parent().ok_or(Failure::Storage)?, &std::env::temp_dir(), cache.as_deref(), size)?;
 		Ok(verified)
 	}).await.map_err(|_| Failure::Invalid)?
 }
@@ -425,7 +454,8 @@ pub async fn app_update_install(app: AppHandle, window: WebviewWindow, offer_id:
 		let result = result.map_err(|_| "UPDATE_CANCELLED")?;
 		let prepared = result.and_then(|data| {
 			recovery::prepare(&updates.dir, data.version(), || {
-				bridge.update_readiness() == Ok((true, true)) && app.state::<Lifecycle>().begin_update()
+				// Only the backend has to run. The window may be reloading just now and shows the progress later.
+				matches!(bridge.update_readiness(), Ok((true, _))) && app.state::<Lifecycle>().begin_update()
 			})?;
 			Ok(data)
 		});
@@ -495,10 +525,18 @@ fn install(app: &AppHandle, bridge: BackendBridge, verified: manifest::Verified)
 			Updates::publish(app, &mut inner);
 		},
 		|package| {
-			package.install();
+			let version = package.version().to_owned();
+			if let Err(reason) = package.install() {
+				// The next start tells the user. Without the reason it still knows that the update failed.
+				let _ = recovery::explain(&updates.dir, &version, &reason);
+			}
 			// Windows may have cleaned up Tauri before returning a UAC error.
 			#[cfg(windows)]
-			tauri::process::restart(&env);
+			if lifecycle.quits_after_update() {
+				std::process::exit(0);
+			} else {
+				tauri::process::restart(&env);
+			}
 		},
 	);
 	if let Err(error) = outcome {
@@ -522,14 +560,14 @@ pub fn app_update_retry(app: AppHandle, window: WebviewWindow) -> Result<(), Str
 	app.state::<Lifecycle>().request(&app, Action::Relaunch)
 }
 
-/// The user keeps the running version, so a failed update no longer holds back other checks.
+/// The user has seen the result of the last update. A failed one no longer holds back other checks and
+/// a successful one is not announced again to a reloaded window.
 #[tauri::command]
 pub fn app_update_continue(app: AppHandle, window: WebviewWindow) -> Result<Status, String> {
 	require_main(&window)?;
 	let updates = app.state::<Updates>();
 	let mut inner = updates.inner.lock().unwrap();
-	// A late confirmation may have settled it in the meantime.
-	if inner.status.recovery != Some("failed") {
+	if !matches!(inner.status.recovery, Some("failed" | "success")) {
 		return Ok(inner.status.clone());
 	}
 	inner.leave_recovery();
@@ -579,6 +617,24 @@ mod tests {
 		inner.discard();
 		assert!(inner.status.offer_id.is_none());
 		assert!(inner.checking_allowed(true, now));
+	}
+
+	#[test]
+	fn a_repeated_preference_keeps_an_offer_found_by_a_manual_check() {
+		let mut inner = checked_inner(Instant::now());
+		inner.status.offer_id = Some("1".into());
+		assert!(inner.disable());
+		assert!(inner.status.offer_id.is_none() && inner.timer.is_none());
+		assert_eq!(inner.status.state, "disabled");
+		// The user checks by hand while automatic checks are off.
+		inner.status.state = "ok";
+		inner.status.offer_id = Some("2".into());
+		assert!(!inner.disable());
+		assert_eq!(inner.status.offer_id.as_deref(), Some("2"));
+		assert_eq!(inner.status.state, "ok");
+		inner.enabled = Some(true);
+		assert!(inner.disable());
+		assert!(inner.status.offer_id.is_none());
 	}
 
 	#[test]
