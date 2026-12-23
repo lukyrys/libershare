@@ -9,7 +9,7 @@
 	import { formatSize } from '../../scripts/utils.ts';
 	import { connected } from '../../scripts/ws-client.ts';
 	import { productName, productVersion } from '@shared';
-	import { desktopUpdate, dismissUpdate, installUpdate, installing, matchedBackend, recoverUpdate, updateDialog, openRelease, checkingError } from '../../scripts/updates.ts';
+	import { desktopUpdate, dismissUpdate, installUpdate, installing, matchedBackend, recoverUpdate, updateDialog, openRelease, unopenedRelease, checkingError } from '../../scripts/updates.ts';
 	import Dialog from './Dialog.svelte';
 	import Button from '../Buttons/Button.svelte';
 	import ButtonBar from '../Buttons/ButtonBar.svelte';
@@ -25,10 +25,14 @@
 	function answer(action: () => void): void {
 		if (performance.now() >= answerable) action();
 	}
+	// Everything that decides which buttons are shown. The download counter changes too often to count.
+	let shown = $derived([$updateDialog, $desktopUpdate?.error, $matchedBackend && $connected].join());
 	$effect.pre(() => {
-		void $updateDialog;
+		void shown;
+		unopenedRelease.set(null);
 		answerable = performance.now() + SETTLE_MS;
 	});
+	let overlay: HTMLElement | undefined = $state();
 	let field: HTMLInputElement | HTMLTextAreaElement | undefined;
 	let typed = 0;
 	// The dialog can open in the middle of a word. A space or Enter meant for the text must not answer it,
@@ -42,8 +46,10 @@
 	}
 	onMount(() => {
 		const focused = document.activeElement;
-		// Anything below that kept the focus would still answer keys, for example a switch to Enter.
-		if (focused instanceof HTMLElement) focused.blur();
+		// Anything below that kept the focus would still answer keys, for example a switch to Enter. A
+		// screen reader also reads the dialog only when the focus moves into it.
+		if (overlay) overlay.focus({ preventScroll: true });
+		else if (focused instanceof HTMLElement) focused.blur();
 		if (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement) {
 			field = focused;
 			typed = performance.now();
@@ -78,6 +84,7 @@
 		inset: 0;
 		z-index: 3000;
 		background-color: rgb(0 0 0 / 65%);
+		outline: none;
 	}
 	.update,
 	.messages {
@@ -98,6 +105,10 @@
 		white-space: pre-wrap;
 		text-align: left;
 	}
+	.address {
+		overflow-wrap: anywhere;
+		user-select: text;
+	}
 	progress {
 		width: 100%;
 		accent-color: var(--primary-foreground);
@@ -106,11 +117,11 @@
 
 {#if $desktopUpdate}
 	{@const update = $desktopUpdate}
-	<div class="overlay" role="dialog" aria-modal="true" aria-label={$t('updates.title', { productName })}>
+	<div bind:this={overlay} class="overlay" role="dialog" aria-modal="true" aria-label={$t('updates.title', { productName })} aria-describedby="update-messages" tabindex="-1">
 		<Dialog title={$t('updates.title', { productName })}>
 			<div class="update">
 				<!-- Only the messages. A screen reader would also read out every change of the download counter. -->
-				<div class="messages" aria-live="polite">
+				<div class="messages" id="update-messages" aria-live="polite">
 					{#if $updateDialog === 'recovery'}
 						{#if update.error === 'install'}
 							<div>{$t('updates.notInstalled', { version: update.expectedVersion ?? '', current: productVersion })}</div>
@@ -129,8 +140,10 @@
 						<strong>{$t('updates.client', { version: update.latestVersion ?? '' })}</strong>
 						{#if update.notes}<div class="notes">{update.notes}</div>{/if}
 						<div>{$t('updates.restart')}</div>
+						{#if update.manualStart}<div>{$t('updates.manualStart')}</div>{/if}
 						{#if busy}<strong>{$t('updates.transfers')}</strong>{/if}
 					{/if}
+					{#if $unopenedRelease}<div class="address">{$t('updates.openFailed')} {$unopenedRelease}</div>{/if}
 				</div>
 				{#if $updateDialog === 'recovery'}
 					<ButtonBar justify="center">

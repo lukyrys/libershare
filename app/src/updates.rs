@@ -46,10 +46,14 @@ pub struct Status {
 	recovery: Option<&'static str>,
 	expected_version: Option<String>,
 	error: Option<Failure>,
+	/// The error comes from an installation and not from a check.
+	install_failed: bool,
 	/// What the installer said when it failed, in the language of the system.
 	reason: Option<String>,
 	/// The app will not start again after the running update.
 	quitting: bool,
+	/// The user has to start the app after refusing the installation.
+	manual_start: bool,
 }
 
 struct Policy {
@@ -145,6 +149,8 @@ impl Updates {
 			Some(p) if p.target.is_some() => "install",
 			Some(_) => "notify",
 		};
+		inner.status.manual_start = policy.as_ref().and_then(|p| p.target.as_ref())
+			.is_some_and(manifest::Target::needs_manual_start);
 		inner.status.state = "disabled";
 		recovery::read(&dir, &mut inner.status);
 		Self { policy, dir, inner: Mutex::new(inner) }
@@ -334,6 +340,7 @@ async fn check(app: &AppHandle, manual: bool) -> Result<Status, String> {
 		inner.status.state = "checking";
 		inner.status.offer_id = None;
 		inner.status.error = None;
+		inner.status.install_failed = false;
 		Updates::publish(app, &mut inner);
 	}
 	let result = Abortable::new(manifest::check(app, policy), reg).await;
@@ -473,6 +480,7 @@ pub async fn app_update_install(app: AppHandle, window: WebviewWindow, offer_id:
 			Err(error) => {
 				inner.status.state = "error";
 				inner.status.error = Some(error);
+				inner.status.install_failed = true;
 				return Ok(Updates::publish(&app, &mut inner));
 			}
 		};
@@ -535,7 +543,7 @@ fn install(app: &AppHandle, bridge: BackendBridge, verified: manifest::Verified)
 		},
 		|package| {
 			let version = package.version().to_owned();
-			if let Err(reason) = package.install() {
+			if let Err(reason) = package.install(!lifecycle.quits_after_update(), app.path().cache_dir().ok().as_deref()) {
 				// The next start tells the user. Without the reason it still knows that the update failed.
 				let _ = recovery::explain(&updates.dir, &version, &reason);
 			}
@@ -552,6 +560,7 @@ fn install(app: &AppHandle, bridge: BackendBridge, verified: manifest::Verified)
 		let mut inner = updates.inner.lock().unwrap();
 		inner.status.recovery = Some("failed");
 		inner.status.error = Some(error);
+		inner.status.install_failed = true;
 		inner.status.state = "error";
 		Updates::publish(app, &mut inner);
 	}

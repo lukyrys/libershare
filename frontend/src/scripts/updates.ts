@@ -23,8 +23,12 @@ export interface DesktopUpdate {
 	recovery: 'pending' | 'failed' | 'success' | null;
 	expectedVersion: string | null;
 	error: 'network' | 'invalid' | 'storage' | 'backend' | 'install' | null;
+	/** The error comes from an installation and not from a check. */
+	installFailed: boolean;
 	reason: string | null;
 	quitting: boolean;
+	/** The user has to start the app after refusing the installation. */
+	manualStart: boolean;
 }
 
 interface Bridge {
@@ -53,8 +57,6 @@ export const dismissedVersion = writable<string | null>(null);
 /** An installation was confirmed and has not ended yet. */
 export const installing = writable(false);
 const installError = writable(false);
-/** The last error came from an installation, not from a check. Stays set after its dialog is closed. */
-export const installFailed = writable(false);
 /** Which update dialog to show, null for none. */
 export const updateDialog = derived([desktopUpdate, connected, dismissedVersion, installError], ([update, online, later, failed]) => {
 	if (!update) return null;
@@ -87,11 +89,7 @@ function applyWeb(status: UpdateStatus): void {
 function applyDesktop(status: DesktopUpdate): void {
 	const previous = get(desktopUpdate);
 	if (previous && status.revision <= previous.revision) return;
-	if (status.state !== 'error') installFailed.set(false);
-	else if (get(installing) || get(updateDialog) === 'progress') {
-		installError.set(true);
-		installFailed.set(true);
-	}
+	if (status.state === 'error' && (get(installing) || get(updateDialog) === 'progress')) installError.set(true);
 	desktopUpdate.set(status);
 	checkingError.set(false);
 }
@@ -141,7 +139,6 @@ function startDesktop(): () => void {
 				return;
 			} catch {
 				if (!wanted()) return;
-				checkingError.set(true);
 				await new Promise(resolve => setTimeout(resolve, 2000));
 			}
 		}
@@ -221,16 +218,23 @@ export async function checkNow(): Promise<void> {
 	}
 }
 
+/** Address of a release page that did not open. The update dialog shows it, because notifications need a server. */
+export const unopenedRelease = writable<string | null>(null);
+
 /** Open the page of the offered release in the system browser. */
 export function openRelease(): void {
+	const update = get(desktopUpdate);
+	const version = nativeBackend ? ((update?.recovery === 'failed' ? update.expectedVersion : null) ?? update?.latestVersion) : get(webUpdate)?.latestVersion;
+	const url = productGithub + '/releases/tag/v' + version;
+	unopenedRelease.set(null);
 	if (nativeBackend) {
 		void bridge()
 			.core.invoke('app_update_open')
-			.catch(() => addNotification(tt('updates.openFailed'), 'error'));
-	} else {
-		const version = get(webUpdate)?.latestVersion;
-		if (isReleaseVersion(version)) openExternalURL(productGithub + '/releases/tag/v' + version);
-	}
+			.catch(() => {
+				if (get(updateDialog)) unopenedRelease.set(url);
+				else addNotification(tt('updates.openFailed') + ' ' + url, 'error');
+			});
+	} else if (isReleaseVersion(version)) openExternalURL(url);
 }
 
 // The state that ends the wait goes through applyDesktop, which reports an error while installing is set.

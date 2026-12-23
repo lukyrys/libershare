@@ -8,21 +8,25 @@ _stage_linux_package() {
 _build_deb() {
 	mkdir -p "$WORK/control" "$WORK/data"
 	_stage_linux_package "$WORK/data" deb
+	# The updater installs with dpkg, which unpacks a package before it looks at Depends. A missing
+	# library would then leave the new version half installed. Pre-Depends refuses it in time.
 	cat >"$WORK/control/control" <<CTRL_EOF
 Package: ${PRODUCT_NAME_LOWER}
 Version: ${PRODUCT_VERSION}
 Architecture: ${PKG_DEB_ARCH}
 Maintainer: LiberSoft <info@libersoft.org>
 Installed-Size: ${PKG_INSTALLED_SIZE}
-Depends: libwebkit2gtk-4.1-0, libgtk-3-0, pkexec, libsystemd0, libasound2t64 | libasound2, libglib2.0-0t64 | libglib2.0-0
+Pre-Depends: libwebkit2gtk-4.1-0, libgtk-3-0, pkexec, libsystemd0, libasound2t64 | libasound2, libglib2.0-0t64 | libglib2.0-0
 Recommends: libpulse0
 Section: net
 Priority: optional
 Homepage: ${PRODUCT_WEBSITE}
 Description: ${PRODUCT_NAME} - peer-to-peer file sharing
 CTRL_EOF
-	tar -cf - -C "$WORK/control" . | xz $XZ_FLAGS >"$WORK/control.tar.xz"
-	tar --owner=0 --group=0 -cf - -C "$WORK/data" . | xz $XZ_FLAGS >"$WORK/data.tar.xz"
+	# No pipe here: it would hide an archive that tar did not finish.
+	tar -cf "$WORK/control.tar" -C "$WORK/control" .
+	tar --owner=0 --group=0 -cf "$WORK/data.tar" -C "$WORK/data" .
+	xz $XZ_FLAGS "$WORK/control.tar" "$WORK/data.tar"
 	echo "2.0" >"$WORK/debian-binary"
 	ar rcs "$FINAL_DIR/${PRODUCT_NAME_LOWER}_${PRODUCT_VERSION}_${PKG_DEB_ARCH}.deb" \
 		"$WORK/debian-binary" \
@@ -114,8 +118,9 @@ PKGINFO_EOF
 		--format=mtree \
 		--options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
 		.
-	bsdtar --uid 0 --gid 0 -cf - -C "$WORK" .PKGINFO .MTREE -C "$PKG_STAGING" usr |
-		xz $XZ_FLAGS >"$FINAL_DIR/${PRODUCT_NAME_LOWER}-${PRODUCT_VERSION}-1-${PKG_PACMAN_ARCH}.pkg.tar.xz"
+	bsdtar --uid 0 --gid 0 -cf "$WORK/package.tar" -C "$WORK" .PKGINFO .MTREE -C "$PKG_STAGING" usr
+	xz $XZ_FLAGS "$WORK/package.tar"
+	mv "$WORK/package.tar.xz" "$FINAL_DIR/${PRODUCT_NAME_LOWER}-${PRODUCT_VERSION}-1-${PKG_PACMAN_ARCH}.pkg.tar.xz"
 }
 
 _build_appimage() {

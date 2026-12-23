@@ -4,6 +4,7 @@ import { productGithub, productVersion } from '@shared/product.ts';
 import { isNewerVersion, isReleaseVersion, productRelease, type UpdateStatus } from '@shared/updates.ts';
 
 const DAY_MS = 86_400_000;
+const WAKE_MS = 60_000;
 const MAX_BYTES = 256 * 1024;
 const FEED = productGithub + '/releases/latest/download/latest.json';
 
@@ -33,12 +34,13 @@ export async function fetchVersion(signal: AbortSignal, request: FetchMetadata =
 	}
 }
 
-interface Options {
-	available?: boolean;
-	now?: () => number;
+/** What the checks take from outside, so that tests can replace it. */
+export interface UpdateChecksDeps {
+	readonly available?: boolean;
+	readonly now?: () => number;
 	/** Milliseconds from a clock that a time correction cannot move. */
-	elapsed?: () => number;
-	request?: FetchMetadata;
+	readonly elapsed?: () => number;
+	readonly request?: FetchMetadata;
 }
 
 /** Checks once a day for a new release and tells connected clients. The last result survives a restart. */
@@ -58,13 +60,13 @@ export class UpdateChecks {
 	private stopped = false;
 	private status: UpdateStatus;
 
-	constructor(dataDir: string, ipc: boolean, send: (status: UpdateStatus) => void, options: Options = {}) {
+	constructor(dataDir: string, ipc: boolean, send: (status: UpdateStatus) => void, deps: UpdateChecksDeps = {}) {
 		this.file = join(dataDir, 'update-check.json');
 		this.send = send;
-		this.now = options.now ?? Date.now;
-		this.elapsed = options.elapsed ?? (() => performance.now());
-		this.request = options.request;
-		const available = !ipc && (options.available ?? Boolean(productRelease));
+		this.now = deps.now ?? Date.now;
+		this.elapsed = deps.elapsed ?? (() => performance.now());
+		this.request = deps.request;
+		const available = !ipc && (deps.available ?? Boolean(productRelease));
 		this.status = { serverVersion: productVersion, latestVersion: null, checkedAt: null, revision: 0, state: 'disabled', enabled: false, available };
 		if (available) this.restore();
 	}
@@ -94,6 +96,7 @@ export class UpdateChecks {
 		}
 	}
 
+	/** A copy of the current status. */
 	get(): UpdateStatus {
 		return { ...this.status };
 	}
@@ -107,6 +110,7 @@ export class UpdateChecks {
 		}
 	}
 
+	/** Turn the daily check on or off. Turning it off also cancels a running check. */
 	configure(enabled: boolean): void {
 		if (this.stopped || enabled === this.status.enabled) return;
 		if (!enabled) {
@@ -119,24 +123,31 @@ export class UpdateChecks {
 		this.schedule();
 	}
 
+	/** Milliseconds until the next automatic check. */
+	private delay(): number {
+		const age = this.status.checkedAt ? this.now() - Date.parse(this.status.checkedAt) : DAY_MS;
+		// Only a successful check may wait a day. After a failed one, the growing retry limit decides. A check
+		// from the future means that the clock was wrong then, so nobody knows how old it is.
+		const due = this.failures || age < 0 ? 0 : DAY_MS - age;
+		return Math.max(0, this.retryAt - this.elapsed(), due);
+	}
+
 	private schedule(): void {
 		if (this.timer) clearTimeout(this.timer);
 		this.timer = null;
 		if (this.stopped || this.active || !this.status.enabled || !this.status.available) return;
-		// Only a successful check may wait a day. After a failed one, the growing retry limit decides.
-		const due = this.status.checkedAt && !this.failures ? Date.parse(this.status.checkedAt) + DAY_MS - this.now() : 0;
-		const delay = Math.max(this.retryAt - this.elapsed(), due);
+		// Timers stand still while the computer sleeps, so one long wait would take days on a laptop.
 		this.timer = setTimeout(
 			() => {
-				void this.check();
-				// A timer can fire just before the limit ends. A refused check must not be the last one.
+				if (this.delay() <= 0) void this.check();
 				if (!this.active) this.schedule();
 			},
-			Math.min(DAY_MS, Math.max(0, delay))
+			Math.min(WAKE_MS, this.delay())
 		);
 		this.timer.unref();
 	}
 
+	/** Check now, or return the last status when the previous check is less than a minute old. */
 	check(): Promise<UpdateStatus> {
 		if (this.active) return this.active.result;
 		if (this.stopped || !this.status.available || this.elapsed() < this.manualAt) return Promise.resolve(this.get());
@@ -186,6 +197,7 @@ export class UpdateChecks {
 		this.active = null;
 	}
 
+	/** Cancel everything for good. */
 	stop(): void {
 		this.stopped = true;
 		this.cancel();

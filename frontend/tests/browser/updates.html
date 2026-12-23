@@ -69,6 +69,7 @@
 								assert(args.offerId === offer.offerId, 'install uses the native offer ID');
 								return { ...offer, state: 'downloading', received: 123, total: 1024, revision: 3 };
 							}
+							if (cmd === 'app_update_open') throw 'UPDATE_UNAVAILABLE';
 							if (cmd === 'app_update_cancel') return { ...offer, revision: 4, offerId: 'approved-again' };
 							if (cmd === 'app_update_continue') return { ...initial, revision: get(updates.desktopUpdate).revision + 0.5 };
 							if (cmd === 'app_update_confirm' && late) return { ...initial, revision: 12, recovery: 'success' };
@@ -82,7 +83,7 @@
 			}
 			const { api } = await import('/src/scripts/api.ts');
 			const { connected, wsClient } = await import('/src/scripts/ws-client.ts');
-			const { acceptUpdateCheck, updateCheck } = await import('/src/scripts/settings.ts');
+			const { acceptUpdateCheck, updateCheck, showInTray } = await import('/src/scripts/settings.ts');
 			const { t, translations } = await import('/src/scripts/language.ts');
 			const updates = await import('/src/scripts/updates.ts');
 			const { default: About } = await import('/src/pages/About/About.svelte');
@@ -155,6 +156,20 @@
 				acceptUpdateCheck(false);
 				await settle();
 				assert(calls.includes('configured-false'), 'read disabled preference');
+				showInTray.set(false);
+				let closed = 0;
+				const shifted = mount(SettingsSystem, { target, props: { areaID: 'system', onBack: () => closed++ } });
+				await tick();
+				const checksSwitch = target.querySelector('[role=switch][aria-label="' + get(t)('updates.automatic') + '"]');
+				const before = checksSwitch.getAttribute('aria-checked');
+				target.querySelector('[role=switch][aria-label="' + get(t)('settings.system.showInTray') + ':"]').click();
+				await tick();
+				for (let i = 0; i < 20; i++) emit('down');
+				emit('confirmDown');
+				emit('confirmUp');
+				await settle();
+				assert(closed === 1 && checksSwitch.getAttribute('aria-checked') === before, 'the keyboard reaches Save after a row was added');
+				await unmount(shifted);
 				const settings = mount(SettingsSystem, { target, props: { areaID: 'system', onBack: () => returns++ } });
 				await tick();
 				const toggle = target.querySelector('[role=switch][aria-label="' + get(t)('updates.automatic') + '"]');
@@ -208,19 +223,31 @@
 				key('keydown', 'Enter');
 				const early = mount(UpdateDialog, { target });
 				await pause();
-				assert(document.activeElement === document.body, 'nothing under the dialog keeps the keys');
+				const dialog = target.querySelector('.overlay');
+				assert(document.activeElement === dialog, 'nothing under the dialog keeps the keys');
+				assert(document.getElementById(dialog.getAttribute('aria-describedby')).innerText.includes(notice('client')), 'a screen reader reads the offer when the dialog opens');
 				key('keyup', 'Enter');
 				await settle();
 				assert(get(updates.updateDialog) === 'offer' && pressed === 1 && cancelled === 1, 'a press that began on the page does not answer the dialog');
 				await unmount(early);
 				await settle();
+				key('keydown', 'Enter');
 				leavePress();
+				let chosen = 0;
+				const leaveMenu = useArea('pressed-page', { confirmUp: () => chosen++ }, { x: 0, y: 8 });
+				activateArea('pressed-page');
+				key('keyup', 'Enter');
+				assert(pressed === 2 && cancelled === 2 && !chosen, 'a press that began on a page does not choose from the menu that replaced it');
+				press('Enter');
+				assert(chosen === 1, 'the menu answers its own press');
+				leaveMenu();
 				focusable.remove();
 				const field = target.appendChild(document.createElement('input'));
 				field.focus();
 				let modal = mount(UpdateDialog, { target });
 				await tick();
 				assert(target.textContent.includes(offer.notes), 'release notes are plain text');
+				assert(!target.innerText.includes(get(t)('updates.manualStart')), 'most packages start the app again by themselves');
 				assert(document.activeElement !== field, 'the dialog takes the keys from a text field');
 				press(' ');
 				press('Enter');
@@ -270,6 +297,14 @@
 				receive({ payload: { ...offer, revision: 5, mode: 'notify', offerId: null } });
 				await settle();
 				assert(!get(updates.updateDialog) && !button('updates.review'), 'notification-only packages cannot install');
+				receive({ payload: { ...offer, revision: 5.1, offerId: 'msi', manualStart: true } });
+				updates.dismissedVersion.set(null);
+				connected.set(true);
+				await settle();
+				assert(get(updates.updateDialog) === 'offer' && target.innerText.includes(get(t)('updates.manualStart')), 'the user knows what follows a refused MSI');
+				updates.dismissedVersion.set(latestVersion);
+				connected.set(false);
+				await settle();
 				receive({ payload: { ...initial, revision: 6, recovery: 'pending' } });
 				connected.set(true);
 				await settle();
@@ -287,15 +322,22 @@
 				receive({ payload: { ...initial, revision: 9.3, recovery: 'failed', error: 'install', expectedVersion: latestVersion, reason: 'Access is denied.' } });
 				await tick();
 				assert(target.innerText.includes(get(t)('updates.notInstalled', { version: latestVersion, current: productVersion })) && target.innerText.includes('Access is denied.') && !button('updates.retry'), 'a refused installer is not reported as a failed start');
-				receive({ payload: { ...initial, revision: 9.4, recovery: 'failed', error: 'backend' } });
+				receive({ payload: { ...initial, revision: 9.4, recovery: 'failed', error: 'backend', expectedVersion: latestVersion } });
 				await tick();
 				assert(button('updates.retry') && button('exit.quitApplication.title') && !button('updates.continue'), 'repair available without IPC');
+				await pause();
+				button('updates.release').click();
+				await settle();
+				assert(target.querySelector('[role=dialog]').innerText.includes(productGithub + '/releases/tag/v' + latestVersion), 'the address is shown when no browser opens');
 				connected.set(true);
 				await settle();
 				let confirmed = 0;
 				const leave = useArea('late-page', { confirmUp: () => confirmed++ }, { x: 0, y: 9 });
 				activateArea('late-page');
 				assert(get(activeArea) === 'update-dialog', 'a page mounted under the dialog does not take its input');
+				button('updates.continue').click();
+				await settle();
+				assert(!calls.includes('app_update_continue'), 'a button that has just moved into place does not answer');
 				await pause();
 				button('updates.continue').click();
 				await settle();
@@ -311,6 +353,7 @@
 				receive({ payload: { ...initial, revision: 10, recovery: 'pending' } });
 				connected.set(true);
 				await settle();
+				assert(!lost && !get(updates.checkingError), 'a server that has not answered yet is not an error');
 				receive({ payload: { ...initial, revision: 11, recovery: 'failed', error: 'backend' } });
 				await waitFor(() => calls.filter(cmd => cmd === 'app_update_confirm').length && get(updates.desktopUpdate).recovery !== 'failed', 'a lost version request is repeated and confirms a slow start');
 				const expired = { ...offer, revision: 13, offerId: 'expired' };
@@ -331,7 +374,7 @@
 						setTimeout(() => receive({ payload: { ...offer, ...ended, revision: started + 1 } }), 60);
 						throw 'UPDATE_BUSY';
 					}
-					if (cmd === 'app_update_install') return { ...offer, revision: 30, state: 'error', error: 'network', offerId: null };
+					if (cmd === 'app_update_install') return { ...offer, revision: 30, state: 'error', error: 'network', installFailed: true, offerId: null };
 					return invoke(cmd, args);
 				};
 				await updates.installUpdate('expired');
@@ -352,6 +395,11 @@
 				updates.dismissUpdate();
 				await tick();
 				assert(target.innerText.includes(get(t)('updates.installError')) && !target.innerText.includes(get(t)('updates.checkFailed')), 'About does not blame the check for a failed installation');
+				// A reloaded window knows only what the app tells it.
+				updates.desktopUpdate.set(null);
+				receive({ payload: { ...offer, revision: 31, state: 'error', error: 'network', installFailed: true, offerId: null } });
+				await tick();
+				assert(!get(updates.updateDialog) && target.innerText.includes(get(t)('updates.installError')), 'nor does it after a reload of the window');
 				connected.set(false);
 				remote = { ...web, serverVersion: productVersion, available: false, enabled: false, state: 'disabled' };
 				connected.set(true);

@@ -69,14 +69,22 @@ impl Target {
 		Some(target)
 	}
 
+	/// The app ends before Windows asks for permission to install an MSI, so nobody opens it after a refusal.
+	pub fn needs_manual_start(&self) -> bool {
+		self.kind == "msi"
+	}
+
 	/// Check free space only where the updater of this format writes: Windows installers go to the temporary
 	/// folder, DEB and RPM packages to the first of two folders that takes them, the rest next to the app.
 	pub fn room(&self, app: &Path, temp: &Path, cache: Option<&Path>, size: u64) -> Result<(), Failure> {
-		space(app, size * 2)?;
+		// An unpacked app takes about three times the size of its package. DEB and RPM put it next to the
+		// old one, and an NSIS installer unpacks it into the temporary folder first.
+		let times = |n: u64| size.saturating_mul(n);
+		space(app, times(match self.kind { "deb" | "rpm" => 5, "app" => 3, _ => 2 }))?;
 		match self.kind {
 			"nsis" | "msi" => {
 				tempfile::NamedTempFile::new_in(temp).map_err(|_| Failure::Storage)?;
-				space(temp, size * 2)
+				space(temp, times(if self.kind == "nsis" { 5 } else { 2 }))
 			}
 			"deb" | "rpm" => [Some(temp), cache].into_iter().flatten()
 				.any(|dir| tempfile::NamedTempFile::new_in(dir).is_ok() && space(dir, size).is_ok())
@@ -230,6 +238,7 @@ fn append(data: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), Failure>
 
 pub struct Verified {
 	update: Update,
+	filename: String,
 	bytes: Vec<u8>,
 }
 
@@ -238,9 +247,65 @@ impl Verified {
 		&self.update.version
 	}
 
-	/// On success, Windows ends the app in here and the installer starts the new version.
-	pub fn install(self) -> Result<(), String> {
-		self.update.install(self.bytes).map_err(|error| error.to_string())
+	/// On success, Windows ends the app in here and the installer starts the new version if `restart` is set.
+	/// The cache folder takes a Linux package when the temporary one cannot.
+	pub fn install(
+		self,
+		restart: bool,
+		#[cfg_attr(not(target_os = "linux"), allow(unused))] cache: Option<&Path>,
+	) -> Result<(), String> {
+		#[cfg(target_os = "linux")]
+		if let Some(manager) = PackageManager::of(&self.filename) {
+			let temp = std::env::temp_dir();
+			return manager.install(&self.bytes, Path::new("pkexec"), [Some(temp.as_path()), cache].into_iter().flatten());
+		}
+		self.update.restart_after_install(restart).install(self.bytes).map_err(|error| error.to_string())
+	}
+}
+
+/// Installs DEB and RPM packages in place of the updater plugin. After a refused permission the plugin asks
+/// for a password by itself and then runs sudo, and it does not pass on what went wrong.
+#[cfg(target_os = "linux")]
+struct PackageManager {
+	command: [&'static str; 2],
+	filename: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+impl PackageManager {
+	fn of(filename: &str) -> Option<Self> {
+		match Path::new(filename).extension()?.to_str()? {
+			"deb" => Some(Self { command: ["/usr/bin/dpkg", "-i"], filename: "package.deb" }),
+			"rpm" => Some(Self { command: ["/usr/bin/rpm", "-U"], filename: "package.rpm" }),
+			_ => None,
+		}
+	}
+
+	fn install<'a>(&self, bytes: &[u8], pkexec: &Path, dirs: impl Iterator<Item = &'a Path>) -> Result<(), String> {
+		let mut failure = "No folder for the package".to_owned();
+		for dir in dirs {
+			let stored = tempfile::Builder::new().prefix("update-").tempdir_in(dir).and_then(|folder| {
+				let package = folder.path().join(self.filename);
+				std::fs::write(&package, bytes)?;
+				Ok((folder, package))
+			});
+			match stored {
+				Ok((_folder, package)) => return self.run(pkexec, &package),
+				Err(error) => failure = error.to_string(),
+			}
+		}
+		Err(failure)
+	}
+
+	fn run(&self, pkexec: &Path, package: &Path) -> Result<(), String> {
+		// Without its own agent, pkexec cannot wait for a password in a terminal the user does not watch.
+		let output = std::process::Command::new(pkexec).arg("--disable-internal-agent").args(self.command).arg(package)
+			.stdin(std::process::Stdio::null()).output().map_err(|error| format!("pkexec: {error}"))?;
+		if output.status.success() {
+			return Ok(());
+		}
+		let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+		Err(if said.is_empty() { output.status.to_string() } else { said })
 	}
 }
 
@@ -255,7 +320,7 @@ pub fn verify(update: Update, filename: &str, bytes: Vec<u8>) -> Result<Verified
 	{
 		return Err(Failure::Invalid);
 	}
-	Ok(Verified { update, bytes })
+	Ok(Verified { update, filename: filename.to_owned(), bytes })
 }
 
 fn space(path: &Path, required: u64) -> Result<(), Failure> {
@@ -298,6 +363,7 @@ mod tests {
 				let target = Target::new(os, arch, Some(bundle)).unwrap();
 				assert_eq!(target.key, key.replace("ARCH", arch));
 				assert!(target.filename("1.10.0").ends_with(ext));
+				assert_eq!(target.needs_manual_start(), ext == ".msi");
 			}
 		}
 	}
@@ -598,6 +664,39 @@ mod tests {
 		assert!(!inner.occupied(true) && inner.occupied(false));
 	}
 
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_linux_package_is_installed_once_and_a_refusal_ends_it() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let tmp = tempfile::tempdir().unwrap();
+		let pkexec = tmp.path().join("pkexec");
+		let log = tmp.path().join("log");
+		assert!(PackageManager::of("LiberShare_1.10.0_linux_x86_64.AppImage").is_none());
+		for (name, command) in [("libershare_1.10.0_amd64.deb", "/usr/bin/dpkg -i"), ("libershare-1.10.0-1.x86_64.rpm", "/usr/bin/rpm -U")] {
+			let manager = PackageManager::of(name).unwrap();
+			for (end, expected) in [
+				("exit 0", Ok(())),
+				("echo progress; echo 'Request dismissed' >&2; exit 126", Err("Request dismissed".to_owned())),
+				("exit 1", Err("exit status: 1".to_owned())),
+			] {
+				let script = format!("#!/bin/sh\necho \"$1 $2 $3 $(cat \"$4\")\" >>'{}'\n{end}\n", log.display());
+				std::fs::write(&pkexec, script).unwrap();
+				std::fs::set_permissions(&pkexec, std::fs::Permissions::from_mode(0o755)).unwrap();
+				// The first folder cannot take the package.
+				let missing = tmp.path().join("missing");
+				let result = manager.install(b"bytes", &pkexec, [missing.as_path(), tmp.path()].into_iter());
+				assert_eq!(result, expected);
+				let calls = std::fs::read_to_string(&log).unwrap();
+				assert_eq!(calls, format!("--disable-internal-agent {command} bytes\n"));
+				std::fs::remove_file(&log).unwrap();
+			}
+			assert!(manager.install(b"bytes", &tmp.path().join("none"), [tmp.path()].into_iter()).unwrap_err().starts_with("pkexec: "));
+			assert!(manager.install(b"bytes", &pkexec, [tmp.path().join("missing").as_path()].into_iter()).is_err());
+		}
+		assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1, "no package stays behind");
+	}
+
 	#[test]
 	fn space_is_needed_only_where_the_format_writes() {
 		let tmp = tempfile::tempdir().unwrap();
@@ -606,12 +705,19 @@ mod tests {
 		let room = |kind, temp, cache, size| Target { key: String::new(), kind }.room(app, temp, cache, size);
 		for kind in ["nsis", "msi", "app", "appimage", "deb", "rpm"] {
 			assert_eq!(room(kind, app, None, 1), Ok(()));
-			assert_eq!(room(kind, app, Some(app), u64::MAX / 4), Err(Failure::Storage));
+			for size in [u64::MAX / 4, u64::MAX] {
+				assert_eq!(room(kind, app, Some(app), size), Err(Failure::Storage));
+			}
 			// The temporary folder is full or cannot be written.
 			let elsewhere = matches!(kind, "app" | "appimage");
 			assert_eq!(room(kind, &missing, None, 1).is_ok(), elsewhere, "{kind}");
 			let fallback = elsewhere || matches!(kind, "deb" | "rpm");
 			assert_eq!(room(kind, &missing, Some(app), 1).is_ok(), fallback, "{kind}");
+		}
+		// Room for the package and a copy of it is not enough where the format unpacks the app.
+		let size = fs2::available_space(app).unwrap() * 2 / 5;
+		for (kind, enough) in [("nsis", false), ("deb", false), ("rpm", false), ("app", false), ("msi", true), ("appimage", true)] {
+			assert_eq!(room(kind, app, None, size).is_ok(), enough, "{kind}");
 		}
 	}
 
